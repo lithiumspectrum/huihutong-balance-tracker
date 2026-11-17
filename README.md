@@ -1,4 +1,4 @@
-# 宿舍水电余额监控（balance-tracker）
+# 慧湖通宿舍水电余额监控（huihutong-balance-tracker）
 
 每小时抓一次宿舍水电余额，**长期存档**并画成曲线，余额低于阈值时给你推送提醒。
 
@@ -23,7 +23,7 @@
 ## 2. 目录结构
 
 ```
-balance-tracker/
+huihutong-balance-tracker/
 ├── tracker.py                 # 主程序（仅标准库，兼容 Python 3.9）
 ├── config.example.json        # 配置模板（复制为 config.json）
 ├── config.json                # ★本机私有，已被 git 忽略
@@ -114,7 +114,7 @@ git config core.hooksPath .githooks       # 启用凭据拦截钩子（clone 后
 launchctl print gui/501/com.shuoli.balance-tracker | head -30   # print：查看任务状态
 launchctl kickstart -k gui/501/com.shuoli.balance-tracker       # kickstart -k：立刻重跑一次
 tail -f logs/tracker.log                                        # tail -f：持续跟踪日志尾部
-~/…/balance-tracker/scripts/uninstall_launchd.sh                # 卸载定时任务（保留数据）
+~/…/huihutong-balance-tracker/scripts/uninstall_launchd.sh                # 卸载定时任务（保留数据）
 ```
 
 ## 6. 阈值与提醒：按需配置

@@ -22,7 +22,7 @@ enum Paths {
     static var projectDir: String {
         if let v = UserDefaults.standard.string(forKey: "projectDir"), !v.isEmpty { return v }
         if let v = Bundle.main.object(forInfoDictionaryKey: "ProjectDir") as? String, !v.isEmpty { return v }
-        return NSHomeDirectory() + "/Doubao/chats/2026-11-17/new-chat/balance-tracker"
+        return NSHomeDirectory() + "/Doubao/chats/2026-11-17/new-chat/huihutong-balance-tracker"
     }
     static var db: String { projectDir + "/data/balance.sqlite3" }
     static var dashboard: String { projectDir + "/dashboard.html" }
@@ -102,7 +102,10 @@ final class BalanceStore {
         var failures: [Date] = []
         var fails = 0
         var db: OpaquePointer?
-        guard sqlite3_open_v2(Paths.db, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+        // 用 READWRITE 而不是 READONLY：库是 WAL 模式，当 tracker.py 正常退出后
+        // -wal/-shm 会被删除，此时纯只读连接需要自己创建 -shm，会因"只读"而被拒（CANTOPEN），
+        // 界面就会错误地显示"暂无数据"。READWRITE 允许创建 -shm，App 这边仍然只做查询。
+        guard sqlite3_open_v2(Paths.db, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let db else {
             return (samples, failures, fails)
         }
         defer { sqlite3_close(db) }

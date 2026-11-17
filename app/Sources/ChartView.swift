@@ -83,7 +83,9 @@ final class ChartView: NSView {
             grid.lineWidth = 1
             grid.stroke()
 
-            let label = "¥" + String(format: "%.\(decimals)f", value)
+            // 浮点计算可能得到 -0.0，格式化成 "¥-0" 很刺眼，这里把"半个步长以内"的零归正
+            let shown = abs(value) < step * 0.5 ? 0.0 : value
+            let label = "¥" + String(format: "%.\(decimals)f", shown)
             let size = (label as NSString).size(withAttributes: tickAttrs)
             (label as NSString).draw(at: NSPoint(x: plot.minX - size.width - 6, y: yPos - size.height / 2),
                                      withAttributes: tickAttrs)
