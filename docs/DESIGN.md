@@ -88,9 +88,31 @@ meta   (key, value)          -- 预留
 - 不启动 HTTP 服务 → 没有端口、没有跨设备访问风险、关掉终端也不影响；
 - 不引用 CDN → 断网、飞行模式下照样能看；
 - 曲线用 Canvas 手绘 → 无第三方图表库，单文件 ~30KB，永远不会因为依赖升级而坏；
-- 页面每 5 分钟自刷新（`visibilityState` 为 visible 时才刷），所以打开着也能跟上最新采样。
+- **不做整页自动重载**：`file://` 下 `location.reload()` 会有一瞬间白屏，观感像"曲线闪白"，因此改为右上角手动「刷新数据」按钮；
+- 抗闪白三件套：`<head>` 最前面一段内联 `<style>` 先把 `html,body` 铺成 `#0e1116`（首帧就是深色，不会先白一下）；`draw()` 开头用 `fillRect` 铺满画布底色（原来的 `clearRect` 会留透明像素）；容器宽度还没算出来（`cssW < 120`）时用 `requestAnimationFrame` 重试，避免画出空白帧。
 
 分段绘制：相邻样本间隔超过 `max(95 分钟, 2.5×采样间隔)` 就断开折线，把"漏采"和"数据平稳"在视觉上区分开。
+
+### 6.1 原生菜单栏 App（`app/`）
+
+网页版要开浏览器、文件躺在目录里，日常看余额这件事太绕，于是补了一个零依赖的菜单栏 App：
+
+| 决策 | 理由 |
+|---|---|
+| 纯 AppKit + Core Graphics，不用 SwiftUI | 本机只有 Command Line Tools，缺 `SwiftUIMacros` 宏插件，`@State`/`@StateObject` 无法编译；AppKit 零宏零依赖，`swiftc` 一条命令出包 |
+| `LSUIElement=1` + `NSStatusItem` | 只在菜单栏出现，不进 Dock、不抢焦点；标题直接显示 `¥149.43`，扫一眼就知道 |
+| App **只读** SQLite | 采样、告警、自愈仍然全部在 `tracker.py`（launchd 驱动）里；App 不写库就不会和定时任务争 WAL 写锁，职责边界清晰 |
+| 曲线自己画（`NSBezierPath`） | 不引入 Charts 等依赖，纵轴用 nice-step（1/2/5×10ⁿ）取整齐刻度，横轴末尾留 6% 边距，数据只到 14:05 时不会硬拉满一小时 |
+| "立即采样"走 `Process` 调 `tracker.py fetch` | 复用同一套采集/告警/落库逻辑，不在 App 里再写一份网络请求 |
+| 阈值改动用 `NSAlert` + `accessoryView` | 改完直接写回 `config.json`，CLI 与 App 看到的是同一个阈值 |
+| 登录自启用 LaunchAgent | `RunAtLoad` + `LimitLoadToSessionType=Aqua`，只在图形会话里拉起，重启后自动回到菜单栏 |
+
+排障经验（真实踩到的）：
+
+1. `refresh()` 若在 `loadView` 之前被数据回调触发，`statValues` 还是空数组，取下标直接 SIGTRAP —— 解决：`controller.loadViewIfNeeded()` 前置 + `refresh()` 开头 `guard statValues.count == 3`。
+2. 脚本里 `$TARGET）` 这种"变量名后面紧跟全角括号"会被 bash 吞进变量名，`set -u` 下立刻 `unbound variable` —— 统一写成 `${TARGET}`。
+3. `-parse-as-library` 会让顶层 `main.swift` 表达式报错，纯 AppKit 手写 `NSApplication.run` 时不要加这个 flag。
+4. 截图自查时 popover 圆角处出现的白色是**透明像素**（`alpha=0`），不是 UI 白底，不要为此改配色。
 
 ## 7. 为什么不用 / 不用什么
 

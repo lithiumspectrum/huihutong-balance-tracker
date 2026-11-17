@@ -19,3 +19,10 @@ dashboard.html
 __pycache__/
 *.pyc
 .venv/
+
+# 构建产物（每台机器自己编译，不入库）
+app/build/
+*.app
+
+# 源码里可能放本地路径的信息
+app/Info.plist.local

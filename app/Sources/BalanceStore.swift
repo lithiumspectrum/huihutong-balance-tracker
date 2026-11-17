@@ -1,0 +1,232 @@
+import AppKit
+import Foundation
+import SQLite3
+
+// ---------------------------------------------------------------------------
+// 数据层（AppKit，无 SwiftUI 依赖）：只读取 tracker.py 产出的 config.json 与 SQLite。
+// 采集/告警仍归 launchd + tracker.py，本 App 负责"看得见 + 手动触发"。
+// ---------------------------------------------------------------------------
+
+struct BalanceSample {
+    let date: Date
+    let value: Double
+}
+
+struct ChangeItem {
+    let date: Date
+    let delta: Double
+    let balance: Double
+}
+
+enum Paths {
+    static var projectDir: String {
+        if let v = UserDefaults.standard.string(forKey: "projectDir"), !v.isEmpty { return v }
+        if let v = Bundle.main.object(forInfoDictionaryKey: "ProjectDir") as? String, !v.isEmpty { return v }
+        return NSHomeDirectory() + "/Doubao/chats/2026-11-17/new-chat/balance-tracker"
+    }
+    static var db: String { projectDir + "/data/balance.sqlite3" }
+    static var dashboard: String { projectDir + "/dashboard.html" }
+    static var tracker: String { projectDir + "/tracker.py" }
+    static let python = "/usr/bin/python3"
+}
+
+private struct ConfigFile: Decodable {
+    struct Room: Decodable { let label: String }
+    struct Alert: Decodable { let threshold_yuan: Double }
+    struct Sampling: Decodable { let interval_minutes: Int }
+    let room: Room
+    let alert: Alert
+    let sampling: Sampling?
+}
+
+enum Health { case ok, warn, bad, none }
+
+final class BalanceStore {
+    var onUpdate: (() -> Void)?
+
+    private(set) var label = "宿舍水电余额"
+    private(set) var threshold: Double = 20
+    private(set) var intervalMinutes = 60
+    private(set) var samples: [BalanceSample] = []
+    private(set) var changes: [ChangeItem] = []
+    private(set) var failures: [Date] = []
+    private(set) var avgDaily = 0.0
+    private(set) var used24h = 0.0
+    private(set) var daysLeft: Double? = nil
+    private(set) var consecutiveFails = 0
+    private(set) var lastUpdate = Date()
+
+    var balance: Double? { samples.last?.value }
+    var latestDate: Date? { samples.last?.date }
+
+    var health: Health {
+        guard let balance else { return .none }
+        if balance < threshold { return .bad }
+        if balance < threshold * 1.5 { return .warn }
+        return .ok
+    }
+
+    var healthText: String {
+        switch health {
+        case .ok: return "余额充足"
+        case .warn: return "偏低，留意"
+        case .bad: return "告急，建议充值"
+        case .none: return "暂无数据"
+        }
+    }
+
+    var menuBarTitle: String {
+        guard let balance else { return "余额 —" }
+        return "¥" + String(format: "%.2f", balance)
+    }
+
+    func reload() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let config = self.readConfig()
+            let dbData = self.readDatabase()
+            DispatchQueue.main.async {
+                self.apply(config: config, dbData: dbData)
+                self.onUpdate?()
+            }
+        }
+    }
+
+    private func readConfig() -> ConfigFile? {
+        guard let data = FileManager.default.contents(atPath: Paths.projectDir + "/config.json") else { return nil }
+        return try? JSONDecoder().decode(ConfigFile.self, from: data)
+    }
+
+    private func readDatabase() -> (samples: [BalanceSample], failures: [Date], consecutiveFails: Int) {
+        var samples: [BalanceSample] = []
+        var failures: [Date] = []
+        var fails = 0
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(Paths.db, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+            return (samples, failures, fails)
+        }
+        defer { sqlite3_close(db) }
+
+        func run(_ sql: String, _ each: (Int64, Double) -> Void) {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                each(sqlite3_column_int64(stmt, 0), sqlite3_column_double(stmt, 1))
+            }
+        }
+
+        run("SELECT ts, balance FROM samples WHERE ok=1 ORDER BY ts") { ts, value in
+            samples.append(BalanceSample(date: Date(timeIntervalSince1970: Double(ts)), value: value))
+        }
+        run("SELECT ts, 0 FROM samples WHERE ok=0 ORDER BY ts") { ts, _ in
+            failures.append(Date(timeIntervalSince1970: Double(ts)))
+        }
+
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT ok FROM samples ORDER BY ts DESC LIMIT 60", -1, &stmt, nil) == SQLITE_OK,
+           let stmt {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if sqlite3_column_int(stmt, 0) == 0 { fails += 1 } else { break }
+            }
+            sqlite3_finalize(stmt)
+        }
+        return (samples, failures, fails)
+    }
+
+    private func apply(config: ConfigFile?, dbData: (samples: [BalanceSample], failures: [Date], consecutiveFails: Int)) {
+        if let config {
+            self.label = config.room.label
+            self.threshold = config.alert.threshold_yuan
+            self.intervalMinutes = config.sampling?.interval_minutes ?? 60
+        }
+        self.samples = dbData.samples
+        self.failures = dbData.failures
+        self.consecutiveFails = dbData.consecutiveFails
+        self.lastUpdate = Date()
+        self.recompute()
+    }
+
+    /// 同步读取（离屏渲染、单元自查时用）
+    func reloadSynchronously() {
+        apply(config: readConfig(), dbData: readDatabase())
+    }
+
+    private func recompute() {
+        guard let last = samples.last else {
+            avgDaily = 0; used24h = 0; daysLeft = nil; changes = []
+            return
+        }
+        let now = Date()
+        var used7 = 0.0, usedDay = 0.0
+        var spanStart: Date?
+        var rows: [ChangeItem] = []
+
+        for index in 1..<samples.count {
+            let previous = samples[index - 1], current = samples[index]
+            let delta = current.value - previous.value
+            if abs(delta) >= 0.005 {
+                rows.append(ChangeItem(date: current.date,
+                                       delta: (delta * 100).rounded() / 100,
+                                       balance: current.value))
+            }
+            guard delta < 0 else { continue }
+            if current.date >= now.addingTimeInterval(-86400) { usedDay += -delta }
+            if current.date >= now.addingTimeInterval(-7 * 86400) {
+                used7 += -delta
+                if spanStart == nil { spanStart = previous.date }
+            }
+        }
+        let spanDays = max(1.0, now.timeIntervalSince(spanStart ?? now) / 86400.0)
+        avgDaily = used7 > 0 ? used7 / spanDays : 0
+        used24h = usedDay
+        daysLeft = avgDaily > 0 ? last.value / avgDaily : nil
+        changes = Array(rows.suffix(6).reversed())
+    }
+
+    // ---------------- 动作 ----------------
+    func sampleNow(completion: @escaping (String) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: Paths.python)
+            process.arguments = [Paths.tracker, "fetch", "--quiet"]
+            process.currentDirectoryURL = URL(fileURLWithPath: Paths.projectDir)
+            let errPipe = Pipe()
+            process.standardError = errPipe
+            var note = "采样完成"
+            do {
+                try process.run()
+                process.waitUntilExit()
+                if process.terminationStatus != 0 {
+                    let text = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    note = text.isEmpty ? "采样失败，详见 logs/tracker.log" : text
+                }
+            } catch {
+                note = "无法启动 tracker.py：\(error.localizedDescription)"
+            }
+            DispatchQueue.main.async {
+                self.reload()
+                completion(note)
+            }
+        }
+    }
+
+    func saveThreshold(_ value: Double, completion: @escaping (String) -> Void) {
+        threshold = value
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: Paths.python)
+            process.arguments = [Paths.tracker, "threshold", String(format: "%.2f", value)]
+            process.currentDirectoryURL = URL(fileURLWithPath: Paths.projectDir)
+            let note = (try? process.run()) != nil ? "阈值已保存为 ¥" + String(format: "%.2f", value) : "保存失败"
+            process.waitUntilExit()
+            DispatchQueue.main.async {
+                self.reload()
+                completion(note)
+            }
+        }
+    }
+}

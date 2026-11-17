@@ -43,10 +43,41 @@ balance-tracker/
 │   ├── install_launchd.sh
 │   └── uninstall_launchd.sh
 ├── .githooks/pre-commit       # 提交前拦截 token/openId 泄漏
+├── app/                       # 原生菜单栏 App（可选，日常查看用）
+│   ├── Sources/*.swift        # AppKit + Core Graphics，无第三方依赖
+│   ├── build.sh               # build = 编译；--install 装进 /Applications 并设登录自启
+│   ├── install_login_item.sh  # 登录自启（写 LaunchAgent plist）
+│   ├── Info.plist             # LSUIElement=1（只在菜单栏，不进 Dock）
+│   └── build/                 # ★编译产物（已被 git 忽略）
 └── docs/{API.md,DESIGN.md}
 ```
 
-## 3. 第一次使用（换机器 / 交接时照此执行）
+## 3. 菜单栏 App（日常就用这个）
+
+`app/` 目录是一个原生 macOS 菜单栏应用 **BalanceBar**：常驻菜单栏，状态栏标题直接显示余额，点开是余额卡片 + 曲线，不必再开浏览器或终端。
+
+```bash
+cd app
+./build.sh              # 只编译，产物在 app/build/BalanceBar.app
+./build.sh --install    # 编译 + 装进 /Applications + 设置登录自启
+open /Applications/BalanceBar.app
+```
+
+- **职责边界**：App 只读 `data/balance.sqlite3`（`import SQLite3`，只读打开），不写库、不负责采样；每小时采样仍由 launchd 的 `com.shuoli.balance-tracker` 完成，两者共享同一份数据。
+- **界面**：`¥149.43` 大字余额、状态胶囊（余额充足 / 余额偏低 / 鉴权失败 / 无数据）、日均消耗 · 近 24 小时 · 预计可用三宫格、`NSBezierPath` 手绘曲线（24 小时 / 7 天 / 30 天 / 全部，含阈值虚线与最新采样点）、最近变动列表。
+- **交互**：`立即采样` 内部调 `tracker.py fetch`；`阈值 ¥20` 弹对话框改阈值（写回 `config.json`）；`完整页面` 打开 `dashboard.html`；`退出` 关闭 App（采样任务照常运行）。
+- **自启**：`~/Library/LaunchAgents/com.shuoli.balancebar.login.plist`，`RunAtLoad` + `LimitLoadToSessionType=Aqua`，仅在有图形登录会话时拉起。
+- **卸载**：
+  ```bash
+  launchctl bootout gui/501/com.shuoli.balancebar.login
+  rm -f ~/Library/LaunchAgents/com.shuoli.balancebar.login.plist
+  rm -rf /Applications/BalanceBar.app
+  ```
+- **为什么是纯 AppKit 而不是 SwiftUI**：本机只装了 Command Line Tools、没有完整 Xcode，SwiftUI 的 `@State` / `@StateObject` 宏插件缺失（编译器报 `external macro implementation type 'SwiftUIMacros.StateMacro' could not be found`），编译必失败。AppKit + Core Graphics（`NSBezierPath`）零宏、零第三方依赖，`swiftc` 一条命令即可出包。
+- **自查入口**：`app/build/BalanceBar.app/Contents/MacOS/BalanceBar --render /tmp/bar.png` 离屏渲染面板为 PNG，不截屏就能看排版；`BALANCEBAR_AUTO_OPEN=1` 启动即展开面板，便于截取真实窗口。
+
+
+## 4. 第一次使用（换机器 / 交接时照此执行）
 
 ```bash
 cd balance-tracker
@@ -59,7 +90,7 @@ git config core.hooksPath .githooks       # 启用凭据拦截钩子（clone 后
 ./scripts/install_launchd.sh              # 安装每小时定时任务
 ```
 
-## 4. 常用命令
+## 5. 常用命令
 
 `tracker.py` 的子命令一览（均为 `python3 tracker.py <子命令>` 的简写形式）：
 
@@ -86,7 +117,7 @@ tail -f logs/tracker.log                                        # tail -f：持�
 ~/…/balance-tracker/scripts/uninstall_launchd.sh                # 卸载定时任务（保留数据）
 ```
 
-## 5. 阈值与提醒：按需配置
+## 6. 阈值与提醒：按需配置
 
 **阈值随时可改，不必动文件：**
 
@@ -108,7 +139,7 @@ tail -f logs/tracker.log                                        # tail -f：持�
 
 提醒有 **冷却时间**（默认 6 小时），余额长期偏低时不会每小时轰炸你；余额从下方回到阈值以上会发一条"已恢复"。
 
-## 6. 数据可靠性
+## 7. 数据可靠性
 
 - **长期保存**：SQLite 单文件，WAL 模式；一条记录约 60 字节，按每小时 1 条算，一年不到 0.6 MB。
 - **双份冗余**：同一份数据同时追加到按月 CSV，SQLite 损坏也能从 CSV 重建。
@@ -116,14 +147,14 @@ tail -f logs/tracker.log                                        # tail -f：持�
 - **精度**：余额保留 2 位小数；上游数据每 2 小时同步一次，所以曲线是阶梯状，同一个值会连续出现 2 个小时——这是上游特性，不是程序问题。
 - **漏采**：Mac 睡眠期间不触发，唤醒后 launchd 会补跑一次（最多补 1 条）。`status` 里的"采样完整度"能看出漏了多少。
 
-## 7. 安全
+## 8. 安全
 
 - `openid` / `unionid` / `token` 是**个人凭据**，只存在本机 `secrets.json`（权限 600），**永不进 git**。
 - 仓库自带 `.githooks/pre-commit`：提交中出现完整 JWT / openId / unionId / satoken 值会被直接拒绝（确需绕过用 `git commit --no-verify`，不建议）。
 - 首次 `clone` 后执行 `git config core.hooksPath .githooks`，否则钩子不生效。
 - 程序只读两个接口（登录、查余额），不涉及充值、支付。
 
-## 8. 推送到 GitHub 前的检查
+## 9. 推送到 GitHub 前的检查
 
 ```bash
 git remote add origin git@github.com:<你的账号>/balance-tracker.git   # remote add = 添加远端
@@ -142,7 +173,7 @@ git ls-files | grep -E 'secrets.json|config.json'                          # 必
   `git config core.hooksPath .githooks`，否则钩子不生效（Git 出于安全不自动执行他人仓库的钩子）。
 - 数据与凭据不进仓库，所以**换机器时靠拷目录**（`data/` + `secrets.json`），不是靠 `git clone`。
 
-## 9. 已知限制
+## 10. 已知限制
 
 1. 上游没有历史明细接口（充值/用电记录全部 404），历史只能靠自己采样累积，所以**从今天开始才有曲线**。
 2. token 是单会话的：手机打开小程序会顶掉脚本的 token，脚本下次采样自动重登，**自愈但有约 1 小时的盲区**。
