@@ -1,0 +1,32 @@
+{
+  "_comment": "复制为 config.json 后按需修改。config.json 已被 .gitignore 排除（含个人房间号）。阈值可随时用 `./tracker.py threshold 30` 改，无需手改本文件。",
+  "room": {
+    "label": "某学生公寓 A栋-3F 101房间",
+    "apartment_id": 16,
+    "room_id": "0000000000000000000"
+  },
+  "api": {
+    "base": "https://api.215123.cn",
+    "timeout_seconds": 20
+  },
+  "sampling": {
+    "interval_minutes": 60
+  },
+  "alert": {
+    "threshold_yuan": 20,
+    "channels": ["macos_notify"],
+    "cooldown_hours": 6,
+    "notify_on_recovery": true,
+    "fail_alert_after": 3,
+    "sound": "Glass",
+    "feishu_webhook": ""
+  },
+  "storage": {
+    "db_path": "data/balance.sqlite3",
+    "csv_mirror": true
+  },
+  "dashboard": {
+    "path": "dashboard.html",
+    "default_window": "30d"
+  }
+}
