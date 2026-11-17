@@ -1,0 +1,150 @@
+# 宿舍水电余额监控（balance-tracker）
+
+每小时抓一次宿舍水电余额，**长期存档**并画成曲线，余额低于阈值时给你推送提醒。
+
+- 上游接口与踩坑细节见 [`docs/API.md`](docs/API.md)（交接必读）
+- 程序结构与设计取舍见 [`docs/DESIGN.md`](docs/DESIGN.md)
+
+当前监控的房间：见本机 `config.json` 的 `room.label`（仓库里的示例文件已脱敏）
+
+---
+
+## 1. 它做了什么
+
+| 能力 | 实现 |
+|---|---|
+| 每小时采样 | macOS `launchd` 定时任务（LaunchAgent），每小时第 5 分钟触发；登录时补跑一次 |
+| 长期保存 | SQLite 主库 `data/balance.sqlite3` + 按月 CSV 镜像 `data/csv/balance-YYYY-MM.csv` |
+| 曲线 | `dashboard.html`，自包含 HTML + Canvas 手绘，双击即看，不联网不启动服务 |
+| 低余额提醒 | macOS 系统通知（默认）；可切换飞书群机器人 webhook |
+| 免人工维护 | token 失效时用 openid/unionId 自动重新登录，无需重新抓包 |
+| 故障可见 | 连续 3 次采样失败会提醒；`doctor` 一键自检 |
+
+## 2. 目录结构
+
+```
+balance-tracker/
+├── tracker.py                 # 主程序（仅标准库，兼容 Python 3.9）
+├── config.example.json        # 配置模板（复制为 config.json）
+├── config.json                # ★本机私有，已被 git 忽略
+├── secrets.example.json       # 凭据模板（复制为 secrets.json）
+├── secrets.json               # ★本机私有（openid/unionid/token），权限 600，已被 git 忽略
+├── dashboard.html             # ★生成的曲线页（已被 git 忽略）
+├── assets/dashboard.template.html
+├── data/
+│   ├── balance.sqlite3        # 主库（WAL 模式）
+│   └── csv/balance-2026-11.csv
+├── logs/
+│   ├── tracker.log            # 采样日志（2MB 轮转）
+│   ├── alerts.log             # 所有告警文本流水
+│   ├── launchd.out / .err     # launchd 捕获的标准输出/错误
+├── launchd/*.plist.template    # 定时任务模板
+├── scripts/
+│   ├── install_launchd.sh
+│   └── uninstall_launchd.sh
+├── .githooks/pre-commit       # 提交前拦截 token/openId 泄漏
+└── docs/{API.md,DESIGN.md}
+```
+
+## 3. 第一次使用（换机器 / 交接时照此执行）
+
+```bash
+cd balance-tracker
+cp config.example.json config.json        # cp = copy（复制），改 room_id 与房间名
+cp secrets.example.json secrets.json      # 填入 openid / unionid（见 docs/API.md 7.2）
+chmod 600 secrets.json                    # chmod = change mode，600 = 仅本人可读写
+git config core.hooksPath .githooks       # 启用凭据拦截钩子（clone 后必须执行一次）
+
+./tracker.py doctor                       # 自检：配置/凭据/网络/登录/数据库
+./scripts/install_launchd.sh              # 安装每小时定时任务
+```
+
+## 4. 常用命令
+
+`tracker.py` 的子命令一览（均为 `python3 tracker.py <子命令>` 的简写形式）：
+
+| 命令 | 作用 |
+|---|---|
+| `./tracker.py fetch` | 立即采一次并落盘、判告警、刷新曲线（定时任务调用的就是它） |
+| `./tracker.py status` | 当前余额、近 7 日均耗、预计可用天数、连续失败、launchd 状态 |
+| `./tracker.py doctor` | 逐项自检，排障首选 |
+| `./tracker.py threshold 30` | **把低余额阈值改为 30 元**（不填数字则显示当前值；改完立即生效） |
+| `./tracker.py channels macos_notify feishu_webhook` | 设置提醒渠道 |
+| `./tracker.py webhook https://open.feishu.cn/...` | 设置飞书群机器人地址 |
+| `./tracker.py notify-test` | 发一条测试提醒，确认链路通 |
+| `./tracker.py render` | 只重新生成 dashboard.html |
+| `./tracker.py export -o ~/Desktop/balance.csv` | 导出全量 CSV（备份/迁移用） |
+| `./tracker.py login` | 强制重新登录并验证余额 |
+| `./tracker.py run` | 前台常驻循环（不想用 launchd 时用，`Ctrl-C` 退出） |
+
+定时任务相关（术语：`launchctl` = **launch control**，macOS 的任务调度控制命令）：
+
+```bash
+launchctl print gui/501/com.shuoli.balance-tracker | head -30   # print：查看任务状态
+launchctl kickstart -k gui/501/com.shuoli.balance-tracker       # kickstart -k：立刻重跑一次
+tail -f logs/tracker.log                                        # tail -f：持续跟踪日志尾部
+~/…/balance-tracker/scripts/uninstall_launchd.sh                # 卸载定时任务（保留数据）
+```
+
+## 5. 阈值与提醒：按需配置
+
+**阈值随时可改，不必动文件：**
+
+```bash
+./tracker.py threshold 20     # 跌破 20 元提醒
+./tracker.py threshold 35.5   # 支持小数
+./tracker.py threshold        # 只看当前阈值
+```
+
+**三种提醒渠道的实现差异：**
+
+| 渠道 | 怎么实现 | 前提 | 电脑关机/睡眠时 |
+|---|---|---|---|
+| `macos_notify`（默认） | 脚本调用 `osascript -e 'display notification …'`，由系统通知中心弹出，带提示音 | 首次需在「系统设置 → 通知」里允许 Script Editor / osascript 发通知 | 收不到（唤醒后不补弹历史通知，但数据不丢） |
+| `feishu_webhook` | POST JSON 到你自己的飞书群「自定义机器人」地址，**纯 HTTP、无需登录态**，手机能收到 | 群里添加自定义机器人，复制 webhook；再 `./tracker.py webhook <url>` | 照常收到（与电脑状态无关） |
+| `stdout` | 打印到终端/launchd 日志，供自己 grep | 无 | 无意义 |
+
+想让手机也能收到提醒，用飞书渠道最省事：飞书群 → 设置 → 群机器人 → 添加「自定义机器人」→ 复制 Webhook 地址 → `./tracker.py webhook <地址>` → `./tracker.py notify-test` 验证。
+
+提醒有 **冷却时间**（默认 6 小时），余额长期偏低时不会每小时轰炸你；余额从下方回到阈值以上会发一条"已恢复"。
+
+## 6. 数据可靠性
+
+- **长期保存**：SQLite 单文件，WAL 模式；一条记录约 60 字节，按每小时 1 条算，一年不到 0.6 MB。
+- **双份冗余**：同一份数据同时追加到按月 CSV，SQLite 损坏也能从 CSV 重建。
+- **备份**：直接拷 `data/` 目录即可；或 `./tracker.py export` 出全量 CSV 存到别处。
+- **精度**：余额保留 2 位小数；上游数据每 2 小时同步一次，所以曲线是阶梯状，同一个值会连续出现 2 个小时——这是上游特性，不是程序问题。
+- **漏采**：Mac 睡眠期间不触发，唤醒后 launchd 会补跑一次（最多补 1 条）。`status` 里的"采样完整度"能看出漏了多少。
+
+## 7. 安全
+
+- `openid` / `unionid` / `token` 是**个人凭据**，只存在本机 `secrets.json`（权限 600），**永不进 git**。
+- 仓库自带 `.githooks/pre-commit`：提交中出现完整 JWT / openId / unionId / satoken 值会被直接拒绝（确需绕过用 `git commit --no-verify`，不建议）。
+- 首次 `clone` 后执行 `git config core.hooksPath .githooks`，否则钩子不生效。
+- 程序只读两个接口（登录、查余额），不涉及充值、支付。
+
+## 8. 推送到 GitHub 前的检查
+
+```bash
+git remote add origin git@github.com:<你的账号>/balance-tracker.git   # remote add = 添加远端
+git push -u origin main                                            # push -u = 推送并记忆上游分支
+```
+
+推之前请务必确认：
+
+```bash
+git status --ignored --short | grep -E 'secrets|config.json|data/|logs/'   # 看到 !! 前缀即为已忽略
+git ls-files | grep -E 'secrets.json|config.json'                          # 必须无输出
+```
+
+- **建议建私有仓库（private）**：这个仓库里的房间号、房间名属于居住信息。
+- `.githooks/pre-commit` 会拦下完整 JWT / openId / unionId；`clone` 之后记得执行一次
+  `git config core.hooksPath .githooks`，否则钩子不生效（Git 出于安全不自动执行他人仓库的钩子）。
+- 数据与凭据不进仓库，所以**换机器时靠拷目录**（`data/` + `secrets.json`），不是靠 `git clone`。
+
+## 9. 已知限制
+
+1. 上游没有历史明细接口（充值/用电记录全部 404），历史只能靠自己采样累积，所以**从今天开始才有曲线**。
+2. token 是单会话的：手机打开小程序会顶掉脚本的 token，脚本下次采样自动重登，**自愈但有约 1 小时的盲区**。
+3. 微信换绑 / 小程序改版会导致自动登录失效，届时按 `docs/API.md` 7.2 重新抓一次包，更新 `openid`/`unionid` 即可。
+4. 只在登录状态下运行；未登录时 launchd 任务仍在，但通知发不出（日志照写）。
