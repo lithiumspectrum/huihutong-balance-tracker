@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<style>html,body{margin:0;background:#0e1116;color:#e6edf3}</style>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>宿舍水电余额 · __ROOM_LABEL__</title>
 <style>
@@ -71,6 +72,10 @@
   td.up{color:var(--accent);} td.down{color:var(--bad);}
   .empty{color:var(--faint);padding:18px 4px;font-size:13px;}
 
+  #refreshBtn{margin-left:8px;margin-top:6px;border:1px solid var(--line);background:var(--panel);
+              color:var(--muted);font-size:11.5px;padding:3px 9px;border-radius:6px;cursor:pointer;
+              font-family:inherit;transition:.15s;}
+  #refreshBtn:hover{color:var(--accent);border-color:rgba(45,212,191,.4);}
   footer{margin-top:22px;color:var(--faint);font-size:11.5px;line-height:1.7;border-top:1px solid var(--line);padding-top:14px;}
   footer b{color:var(--muted);font-weight:500;}
 </style>
@@ -85,6 +90,7 @@
     <div class="h-right">
       生成于 <span id="gen">—</span><br>
       阈值 <span id="thTop">—</span>
+      <button id="refreshBtn" title="重新读取本地数据">刷新数据</button>
     </div>
   </header>
 
@@ -234,10 +240,12 @@ function niceTicks(min, max, count){
 function draw(){
   const dpr = window.devicePixelRatio || 1;
   const cssW = canvas.clientWidth || 900;
+  if(cssW < 120){ requestAnimationFrame(draw); return; }
   const cssH = parseInt(canvas.getAttribute("height"), 10) || 360;
   canvas.width = cssW * dpr; canvas.height = cssH * dpr;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, cssW, cssH);
+  ctx.fillStyle = "#161b22";
+  ctx.fillRect(0, 0, cssW, cssH);
 
   const pts = visiblePoints();
   const pad = {l: 58, r: 16, t: 16, b: 32};
@@ -416,8 +424,8 @@ window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(draw
 renderHeader();
 draw();
 
-// 每 5 分钟自动重载一次，让曲线跟上最新采样（文件模式同样有效）
-setInterval(() => { if(document.visibilityState === "visible") location.reload(); }, 300000);
+// 不再自动 reload（file:// 重载会闪白）。改为手动刷新，见右上角按钮。
+document.getElementById("refreshBtn").addEventListener("click", () => location.reload());
 </script>
 </body>
 </html>
