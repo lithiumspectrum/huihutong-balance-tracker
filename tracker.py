@@ -510,6 +510,10 @@ def _notify_macos(title: str, subtitle: str, message: str, sound: str) -> None:
 
 
 def _notify_feishu(webhook: str, text: str) -> None:
+    """飞书的坑：关键词不匹配、签名校验失败时也返回 HTTP 200，业务错误在 body 的 code 字段。
+
+    常见 code：0 成功；19024 关键词不匹配；19021 签名校验失败；19022 IP 不在白名单；11232 限流。
+    """
     if not webhook:
         raise RuntimeError("feishu_webhook 未配置")
     body = json.dumps({"msg_type": "text", "content": {"text": text}}, ensure_ascii=False).encode("utf-8")
@@ -517,6 +521,15 @@ def _notify_feishu(webhook: str, text: str) -> None:
     with urllib.request.urlopen(req, timeout=15) as resp:
         if resp.status != 200:
             raise RuntimeError("飞书 webhook HTTP %s" % resp.status)
+        raw = resp.read().decode("utf-8", "replace")
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        payload = {}
+    code = payload.get("code", payload.get("StatusCode"))
+    if code not in (0, None):
+        raise RuntimeError("飞书拒收 code=%s msg=%s"
+                           % (code, payload.get("msg") or payload.get("StatusMessage") or "?"))
 
 
 def check_alerts(conn, cfg: dict, balance, ok: bool, error: str) -> list:

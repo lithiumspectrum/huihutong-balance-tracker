@@ -19,14 +19,15 @@ for f in secrets.json config.json; do
   fi
 done
 
-# 2) 内容级：完整 JWT / 微信身份标识 / satoken 头值
+# 2) 内容级：完整 JWT / 微信身份标识 / satoken 头值 / 机器人 webhook 地址
 JWT='eyJ0eXAiOiJKV1Q[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'
 WXID='(openId|openid|unionId|unionid)"?[[:space:]]*[:=][[:space:]]*"?[oO][A-Za-z0-9_-]{20,}'
 TOKH='satoken"?[[:space:]]*[:=][[:space:]]*"?[A-Za-z0-9_.-]{25,}'
+HOOK='open-apis/bot/v2/hook/[0-9a-fA-F-]{20,}'
 
-bad=$(git grep --cached -I -n -E "$JWT|$WXID|$TOKH" -- . 2>/dev/null || true)
+bad=$(git grep --cached -I -n -E "$JWT|$WXID|$TOKH|$HOOK" -- . 2>/dev/null || true)
 if [ -n "$bad" ]; then
-  echo "[BLOCKED] 检测到疑似真实凭据（JWT / openId / unionId / satoken），提交已中止：" >&2
+  echo "[BLOCKED] 检测到疑似真实凭据（JWT / openId / unionId / satoken / 飞书 webhook），提交已中止：" >&2
   printf '%s\n' "$bad" | sed 's/^/    /' >&2
   echo "    如确为占位示例，请改写为 <占位符> 或截断形式（如 eyJ0eXAi...）后重试。" >&2
   fail=1
