@@ -1,0 +1,906 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+宿舍水电余额监控（慧湖通小程序）
+
+职责：
+  1. 通过 api.215123.cn 每小时读取一次房间余额；
+  2. 长期落盘（SQLite 为主库 + 按月 CSV 镜像），可追溯到第一天；
+  3. 余额低于阈值时推送提醒，并支持恢复提醒；
+  4. 生成自包含的 dashboard.html 曲线页（无需联网、无需服务器）。
+
+设计要点（详见 docs/API.md）：
+  - 鉴权失败不会报 HTTP 错误，而是把 result 变成字符串 "--" → 只能靠 result 类型判断；
+  - token 会被下一次登录顶掉 → 登录成功必须立刻落盘；
+  - openId/unionId 长期稳定 → 可无人值守自动续期。
+
+仅依赖 Python 标准库，兼容 macOS 自带 Python 3.9。
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+# --------------------------------------------------------------------------- #
+# 基础路径与常量
+# --------------------------------------------------------------------------- #
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+CONFIG_EXAMPLE = os.path.join(APP_DIR, "config.example.json")
+SECRETS_PATH = os.path.join(APP_DIR, "secrets.json")
+SECRETS_EXAMPLE = os.path.join(APP_DIR, "secrets.example.json")
+LOG_DIR = os.path.join(APP_DIR, "logs")
+LOG_PATH = os.path.join(LOG_DIR, "tracker.log")
+TEMPLATE_PATH = os.path.join(APP_DIR, "assets", "dashboard.template.html")
+
+TZ_LOCAL = timezone(timedelta(hours=8))   # Asia/Shanghai，无夏令时
+
+DEFAULT_CONFIG = {
+    "room": {"label": "未命名房间", "apartment_id": 16, "room_id": ""},
+    "api": {"base": "https://api.215123.cn", "timeout_seconds": 20},
+    "sampling": {"interval_minutes": 60},
+    "alert": {
+        "threshold_yuan": 20,
+        "channels": ["macos_notify"],
+        "cooldown_hours": 6,
+        "notify_on_recovery": True,
+        "fail_alert_after": 3,
+        "sound": "Glass",
+        "feishu_webhook": "",
+    },
+    "storage": {"db_path": "data/balance.sqlite3", "csv_mirror": True},
+    "dashboard": {"path": "dashboard.html", "default_window": "30d"},
+}
+
+
+# --------------------------------------------------------------------------- #
+# 通用小工具
+# --------------------------------------------------------------------------- #
+def now_local() -> datetime:
+    return datetime.now(TZ_LOCAL)
+
+
+def iso(dt: datetime) -> str:
+    return dt.isoformat(timespec="seconds")
+
+
+def ensure_dirs() -> None:
+    os.makedirs(LOG_DIR, exist_ok=True)
+    os.makedirs(os.path.join(APP_DIR, "data", "csv"), exist_ok=True)
+
+
+def _rotate_log_if_needed(max_bytes: int = 2 * 1024 * 1024) -> None:
+    try:
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > max_bytes:
+            shutil.move(LOG_PATH, LOG_PATH + ".1")
+    except OSError:
+        pass
+
+
+def log(message: str) -> None:
+    """写日志到 logs/tracker.log（超过 2MB 轮转一次），同时可被 launchd 捕获。"""
+    ensure_dirs()
+    _rotate_log_if_needed()
+    line = "[%s] %s" % (now_local().strftime("%Y-%m-%d %H:%M:%S"), message)
+    with open(LOG_PATH, "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def read_json(path: str, default=None):
+    if not os.path.exists(path):
+        return default
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def write_json(path: str, data) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def deep_merge(base: dict, override: dict) -> dict:
+    out = dict(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def load_config() -> dict:
+    if not os.path.exists(CONFIG_PATH):
+        if os.path.exists(CONFIG_EXAMPLE):
+            shutil.copyfile(CONFIG_EXAMPLE, CONFIG_PATH)
+            log("config.json 不存在，已从 config.example.json 复制")
+        else:
+            write_json(CONFIG_PATH, DEFAULT_CONFIG)
+    return deep_merge(DEFAULT_CONFIG, read_json(CONFIG_PATH, {}))
+
+
+def save_config(cfg: dict) -> None:
+    payload = {k: v for k, v in cfg.items() if not k.startswith("_")}
+    write_json(CONFIG_PATH, payload)
+
+
+def load_secrets() -> dict:
+    sec = read_json(SECRETS_PATH, {}) or {}
+    for key in ("openid", "unionid", "token"):
+        sec.setdefault(key, "")
+    return sec
+
+
+def save_secrets(sec: dict) -> None:
+    write_json(SECRETS_PATH, sec)
+    try:
+        os.chmod(SECRETS_PATH, 0o600)   # 仅本人可读写
+    except OSError:
+        pass
+
+
+def mask(secret: str, keep: int = 6) -> str:
+    if not secret:
+        return "<空>"
+    if len(secret) <= keep * 2:
+        return secret[:2] + "***"
+    return secret[:keep] + "..." + secret[-4:]
+
+
+# --------------------------------------------------------------------------- #
+# HTTP / 鉴权
+# --------------------------------------------------------------------------- #
+def http_get(url: str, headers: dict, timeout: int = 20) -> tuple:
+    """返回 (http_status, body_text)。HTTP 4xx/5xx 也当作正常返回值，不抛异常。"""
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, OSError) as exc:
+        raise RuntimeError("网络请求失败：%s" % exc)
+
+
+def client_headers(token: str = "") -> dict:
+    """尽量贴近小程序真实请求特征，降低被风控的概率。"""
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "*/*",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+        "Referer": "https://servicewechat.com/wx2660b404a3b7575a/169/page-frame.html",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36 "
+            "MicroMessenger/7.0.20.1781(0x6700143B) NetType/WIFI "
+            "MiniProgramEnv/Windows WindowsWechat/WMPF"
+        ),
+    }
+    if token:
+        headers["satoken"] = token
+    return headers
+
+
+def parse_money(value) -> float:
+    """result 可能是数字，也可能是字符串 "--"（表示未登录/无权限）。"""
+    if isinstance(value, bool) or value is None:
+        raise ValueError("result 不是数值：%r" % (value,))
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        raise ValueError("result 为空")
+    return float(text)   # "--" 会在这里抛 ValueError
+
+
+def api_login(cfg: dict, sec: dict) -> str:
+    """用 openId + unionId 换取新 token。注意：会顶掉旧 token。"""
+    if not sec.get("openid") or not sec.get("unionid"):
+        raise RuntimeError("secrets.json 缺少 openid / unionid，无法自动登录（见 docs/API.md 第 7.2 节）")
+    query = urllib.parse.urlencode({"openId": sec["openid"], "unionId": sec["unionid"]})
+    url = "%s/web-app/auth/certificateLogin?%s" % (cfg["api"]["base"], query)
+    status, body = http_get(url, client_headers(), cfg["api"]["timeout_seconds"])
+    if status != 200:
+        raise RuntimeError("登录接口 HTTP %s：%s" % (status, body[:200]))
+    payload = json.loads(body)
+    token = ((payload.get("data") or {}).get("token")) or ""
+    if not token:
+        raise RuntimeError("登录接口未返回 token：%s" % body[:200])
+    sec["token"] = token
+    save_secrets(sec)
+    log("已重新登录并写入新 token（%s）" % mask(token))
+    return token
+
+
+def api_balance(cfg: dict, token: str) -> float:
+    room = cfg["room"]
+    url = "%s/proxy/qy/sdcz/getRoomBalance?apartmentId=%s&roomId=%s" % (
+        cfg["api"]["base"], room["apartment_id"], room["room_id"],
+    )
+    status, body = http_get(url, client_headers(token), cfg["api"]["timeout_seconds"])
+    if status != 200:
+        raise RuntimeError("余额接口 HTTP %s：%s" % (status, body[:200]))
+    payload = json.loads(body)
+    return parse_money(payload.get("result"))
+
+
+def fetch_balance(cfg: dict, sec: dict) -> dict:
+    """
+    采一次余额。返回 {"ok": bool, "balance": float|None, "raw": str, "relogin": bool, "error": str}
+    策略：先用手上的 token；被判定为鉴权失效（result 非数字）就重新登录并重试一次。
+    """
+    relogin = False
+    last_error = ""
+
+    token = sec.get("token") or ""
+    for attempt in (1, 2):
+        if not token or (attempt == 2 and not relogin):
+            try:
+                token = api_login(cfg, sec)
+                relogin = True
+            except Exception as exc:                      # noqa: BLE001
+                return {"ok": False, "balance": None, "raw": "login_failed",
+                        "relogin": relogin, "error": "登录失败：%s" % exc}
+        try:
+            balance = api_balance(cfg, token)
+            return {"ok": True, "balance": balance, "raw": json.dumps(balance),
+                    "relogin": relogin, "error": ""}
+        except ValueError as exc:
+            # result="--"：token 失效（可能被小程序顶号）
+            last_error = "鉴权失效（%s）" % exc
+            log("token 疑似失效，尝试重新登录")
+            relogin = True
+            try:
+                token = api_login(cfg, sec)
+            except Exception as login_exc:                # noqa: BLE001
+                return {"ok": False, "balance": None, "raw": "login_failed",
+                        "relogin": True, "error": "登录失败：%s" % login_exc}
+        except Exception as exc:                          # noqa: BLE001
+            return {"ok": False, "balance": None, "raw": "error",
+                    "relogin": relogin, "error": str(exc)}
+
+    return {"ok": False, "balance": None, "raw": "auth_failed",
+            "relogin": relogin, "error": "重试后仍失败：%s" % last_error}
+
+
+# --------------------------------------------------------------------------- #
+# 存储层
+# --------------------------------------------------------------------------- #
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS samples (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts      INTEGER NOT NULL,      -- Unix 秒
+    ts_iso  TEXT    NOT NULL,      -- 本地时间 ISO8601
+    balance REAL,                  -- 失败时为 NULL
+    raw     TEXT    NOT NULL,      -- 原始 result 或错误标记
+    ok      INTEGER NOT NULL,      -- 1 成功 / 0 失败
+    source  TEXT    NOT NULL       -- api / manual
+);
+CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts        INTEGER NOT NULL,
+    ts_iso    TEXT    NOT NULL,
+    kind      TEXT    NOT NULL,    -- low_balance / recovered / fetch_failed
+    balance   REAL,
+    threshold REAL,
+    channels  TEXT,
+    detail    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+"""
+
+
+def db_path(cfg: dict) -> str:
+    path = cfg["storage"]["db_path"]
+    if not os.path.isabs(path):
+        path = os.path.join(APP_DIR, path)
+    return path
+
+
+def db_connect(cfg: dict) -> sqlite3.Connection:
+    ensure_dirs()
+    os.makedirs(os.path.dirname(db_path(cfg)), exist_ok=True)
+    conn = sqlite3.connect(db_path(cfg), timeout=20)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.executescript(SCHEMA)
+    conn.commit()
+    return conn
+
+
+def insert_sample(conn: sqlite3.Connection, ts: int, balance, raw: str, ok: bool, source: str = "api") -> bool:
+    iso_text = iso(datetime.fromtimestamp(ts, TZ_LOCAL))
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO samples (ts, ts_iso, balance, raw, ok, source) VALUES (?,?,?,?,?,?)",
+        (ts, iso_text, balance, raw, 1 if ok else 0, source),
+    )
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def csv_mirror(ts: int, balance, raw: str, ok: bool) -> None:
+    """按月追加 CSV，便于 Excel/Numbers 直接打开与异地备份。"""
+    ensure_dirs()
+    dt = datetime.fromtimestamp(ts, TZ_LOCAL)
+    path = os.path.join(APP_DIR, "data", "csv", "balance-%s.csv" % dt.strftime("%Y-%m"))
+    new_file = not os.path.exists(path)
+    with open(path, "a", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        if new_file:
+            writer.writerow(["ts_iso", "ts_unix", "balance_yuan", "ok", "raw"])
+        writer.writerow([iso(dt), ts, "" if balance is None else "%.2f" % balance, int(ok), raw])
+
+
+def last_alert_ts(conn, kind: str):
+    row = conn.execute(
+        "SELECT ts FROM alerts WHERE kind=? ORDER BY ts DESC LIMIT 1", (kind,)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def record_alert(conn, kind: str, balance, threshold, channels, detail: str) -> None:
+    ts = int(time.time())
+    conn.execute(
+        "INSERT INTO alerts (ts, ts_iso, kind, balance, threshold, channels, detail) VALUES (?,?,?,?,?,?,?)",
+        (ts, iso(datetime.fromtimestamp(ts, TZ_LOCAL)), kind, balance, threshold, channels, detail),
+    )
+    conn.commit()
+
+
+def prev_ok_balance(conn, before_ts: int):
+    row = conn.execute(
+        "SELECT balance FROM samples WHERE ok=1 AND ts<? ORDER BY ts DESC LIMIT 1", (before_ts,)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def consecutive_failures(conn) -> int:
+    rows = conn.execute("SELECT ok FROM samples ORDER BY ts DESC LIMIT 50").fetchall()
+    count = 0
+    for row in rows:
+        if row[0] == 0:
+            count += 1
+        else:
+            break
+    return count
+
+
+# --------------------------------------------------------------------------- #
+# 统计
+# --------------------------------------------------------------------------- #
+def compute_stats(conn, threshold: float) -> dict:
+    ok_rows = conn.execute(
+        "SELECT ts, balance FROM samples WHERE ok=1 ORDER BY ts"
+    ).fetchall()
+    samples = [[int(row[0]), float(row[1])] for row in ok_rows]
+    changes = []
+    prev = None
+    for ts, balance in samples:
+        if prev is not None and abs(balance - prev) >= 0.005:
+            changes.append({"ts": ts, "iso": iso(datetime.fromtimestamp(ts, TZ_LOCAL)),
+                            "delta": round(balance - prev, 2), "balance": balance})
+        prev = balance
+
+    latest = samples[-1] if samples else None
+    now_ts = int(time.time())
+
+    # 最近 7 天消耗：只累加"下降"，充值（上升）不计入
+    used_7d = 0.0
+    span_start = None
+    for i in range(1, len(samples)):
+        ts, balance = samples[i]
+        delta = balance - samples[i - 1][1]
+        if ts >= now_ts - 7 * 86400 and delta < 0:
+            used_7d += -delta
+            if span_start is None:
+                span_start = samples[i - 1][0]
+    elapsed_days = 7.0 if span_start is None else max(1.0, (now_ts - span_start) / 86400.0)
+    avg_daily = used_7d / elapsed_days if used_7d > 0 else 0.0
+
+    used_24h = 0.0
+    for i in range(1, len(samples)):
+        ts, balance = samples[i]
+        delta = balance - samples[i - 1][1]
+        if ts >= now_ts - 86400 and delta < 0:
+            used_24h += -delta
+
+    min_30d = max_30d = None
+    for ts, balance in samples:
+        if ts >= now_ts - 30 * 86400:
+            min_30d = balance if min_30d is None else min(min_30d, balance)
+            max_30d = balance if max_30d is None else max(max_30d, balance)
+
+    days_left = None
+    if latest and avg_daily > 0:
+        days_left = latest[1] / avg_daily
+
+    coverage = None
+    if len(samples) >= 2:
+        span_hours = (samples[-1][0] - samples[0][0]) / 3600.0
+        expected = span_hours + 1
+        coverage = min(100.0, 100.0 * len(samples) / expected) if expected else None
+
+    return {
+        "samples": samples,
+        "changes": changes[-25:][::-1],
+        "latest": ({"ts": latest[0], "balance": latest[1],
+                    "iso": iso(datetime.fromtimestamp(latest[0], TZ_LOCAL))} if latest else None),
+        "stats": {
+            "count": len(samples),
+            "first_iso": iso(datetime.fromtimestamp(samples[0][0], TZ_LOCAL)) if samples else None,
+            "used_24h": round(used_24h, 2),
+            "avg_daily_7d": round(avg_daily, 2),
+            "days_left": (round(days_left, 1) if days_left is not None else None),
+            "min_30d": (round(min_30d, 2) if min_30d is not None else None),
+            "max_30d": (round(max_30d, 2) if max_30d is not None else None),
+            "coverage_pct": (round(coverage, 1) if coverage is not None else None),
+        },
+        "failures": [
+            {"ts": int(row[0]), "iso": row[1]} for row in conn.execute(
+                "SELECT ts, ts_iso FROM samples WHERE ok=0 ORDER BY ts DESC LIMIT 50"
+            ).fetchall()
+        ],
+        "threshold": threshold,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 提醒
+# --------------------------------------------------------------------------- #
+def notify_channels(cfg: dict) -> list:
+    channels = list((cfg["alert"].get("channels") or []))
+    if cfg["alert"].get("feishu_webhook") and "feishu_webhook" not in channels:
+        channels.append("feishu_webhook")
+    return channels
+
+
+def notify(cfg: dict, title: str, subtitle: str, message: str) -> list:
+    """按配置推送；返回各渠道结果，同时写 alerts.log 兜底。"""
+    results = []
+    ensure_dirs()
+    with open(os.path.join(LOG_DIR, "alerts.log"), "a", encoding="utf-8") as fh:
+        fh.write("[%s] %s | %s | %s\n" % (now_local().strftime("%Y-%m-%d %H:%M:%S"), title, subtitle, message))
+
+    for channel in notify_channels(cfg):
+        try:
+            if channel == "macos_notify":
+                _notify_macos(title, subtitle, message, cfg["alert"].get("sound") or "Glass")
+                results.append(["macos_notify", "ok"])
+            elif channel == "feishu_webhook":
+                _notify_feishu(cfg["alert"].get("feishu_webhook", ""), "%s｜%s\n%s" % (title, subtitle, message))
+                results.append(["feishu_webhook", "ok"])
+            elif channel == "stdout":
+                print("%s | %s | %s" % (title, subtitle, message))
+                results.append(["stdout", "ok"])
+            else:
+                results.append([channel, "unknown_channel"])
+        except Exception as exc:                          # noqa: BLE001
+            log("推送渠道 %s 失败：%s" % (channel, exc))
+            results.append([channel, "fail: %s" % exc])
+    return results
+
+
+def _notify_macos(title: str, subtitle: str, message: str, sound: str) -> None:
+    def esc(text: str) -> str:
+        return text.replace("\\", "\\\\").replace('"', '\\"')
+
+    script = 'display notification "%s" with title "%s" subtitle "%s" sound name "%s"' % (
+        esc(message), esc(title), esc(subtitle), esc(sound))
+    subprocess.run(["osascript", "-e", script], check=True, capture_output=True, timeout=30)
+
+
+def _notify_feishu(webhook: str, text: str) -> None:
+    if not webhook:
+        raise RuntimeError("feishu_webhook 未配置")
+    body = json.dumps({"msg_type": "text", "content": {"text": text}}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(webhook, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        if resp.status != 200:
+            raise RuntimeError("飞书 webhook HTTP %s" % resp.status)
+
+
+def check_alerts(conn, cfg: dict, balance, ok: bool, error: str) -> list:
+    """返回本次实际触发的告警描述（用于日志）。"""
+    alert_cfg = cfg["alert"]
+    threshold = float(alert_cfg["threshold_yuan"])
+    cooldown = int(alert_cfg["cooldown_hours"]) * 3600
+    now_ts = int(time.time())
+    fired = []
+
+    if ok:
+        latest_ts = conn.execute(
+            "SELECT ts FROM samples WHERE ok=1 ORDER BY ts DESC LIMIT 1").fetchone()[0]
+        prev_balance = prev_ok_balance(conn, latest_ts)
+        stats = compute_stats(conn, threshold)
+        avg_daily = stats["stats"]["avg_daily_7d"]
+        days_left = stats["stats"]["days_left"]
+
+        if balance < threshold:
+            last = last_alert_ts(conn, "low_balance")
+            crossed = prev_balance is not None and prev_balance >= threshold
+            if last is None or (now_ts - last) >= cooldown or crossed:
+                detail = "余额 ¥%.2f 低于阈值 ¥%.2f" % (balance, threshold)
+                if avg_daily:
+                    tail = "；近 7 日均耗 ¥%.2f/天，约剩 %.1f 天" % (avg_daily, days_left or 0)
+                else:
+                    tail = ""
+                message = ("当前余额 ¥%.2f，已低于阈值 ¥%.2f%s。建议尽快充值"
+                           "（0:00–2:00 为结算时段，充值不到账，请避开）。" % (balance, threshold, tail))
+                channels = notify(cfg, "宿舍水电余额偏低", "¥%.2f < ¥%.2f" % (balance, threshold), message)
+                record_alert(conn, "low_balance", balance, threshold,
+                             ",".join(c[0] for c in channels), detail)
+                fired.append("low_balance %.2f" % balance)
+                log("触发低余额提醒：" + message)
+        elif alert_cfg.get("notify_on_recovery"):
+            last_low = last_alert_ts(conn, "low_balance")
+            last_rec = last_alert_ts(conn, "recovered")
+            if last_low and (not last_rec or last_rec < last_low) and balance >= threshold:
+                message = "当前余额 ¥%.2f，已回到阈值 ¥%.2f 以上。" % (balance, threshold)
+                channels = notify(cfg, "余额已恢复", "¥%.2f ≥ ¥%.2f" % (balance, threshold), message)
+                record_alert(conn, "recovered", balance, threshold,
+                             ",".join(c[0] for c in channels), "回到阈值以上")
+                fired.append("recovered %.2f" % balance)
+                log(message)
+    else:
+        fails = consecutive_failures(conn)
+        if fails >= int(alert_cfg.get("fail_alert_after", 3)):
+            last = last_alert_ts(conn, "fetch_failed")
+            if last is None or (now_ts - last) >= 12 * 3600:
+                message = ("连续 %d 次采样失败，最近错误：%s。请运行 `./tracker.py doctor` 检查凭据或网络。"
+                           % (fails, error or "未知"))
+                channels = notify(cfg, "余额采样失败", "连续 %d 次" % fails, message)
+                record_alert(conn, "fetch_failed", None, threshold,
+                             ",".join(c[0] for c in channels), error)
+                fired.append("fetch_failed %d" % fails)
+                log(message)
+    return fired
+
+
+# --------------------------------------------------------------------------- #
+# 仪表盘渲染
+# --------------------------------------------------------------------------- #
+def render_dashboard(conn, cfg: dict) -> str:
+    threshold = float(cfg["alert"]["threshold_yuan"])
+    data = compute_stats(conn, threshold)
+    payload = {
+        "room": cfg["room"]["label"],
+        "generated_at": now_local().strftime("%Y-%m-%d %H:%M"),
+        "threshold": threshold,
+        "interval_minutes": int(cfg["sampling"]["interval_minutes"]),
+        "default_window": cfg["dashboard"].get("default_window", "30d"),
+        "latest": data["latest"],
+        "stats": data["stats"],
+        "samples": data["samples"],
+        "failures": data["failures"],
+        "changes": data["changes"],
+    }
+    if os.path.exists(TEMPLATE_PATH):
+        with open(TEMPLATE_PATH, "r", encoding="utf-8") as fh:
+            template = fh.read()
+    else:
+        template = "<html><body><pre>__STATE_JSON__</pre></body></html>"
+    html = (template
+            .replace("__ROOM_LABEL__", cfg["room"]["label"])
+            .replace("__STATE_JSON__", json.dumps(payload, ensure_ascii=False)))
+
+    out = cfg["dashboard"]["path"]
+    if not os.path.isabs(out):
+        out = os.path.join(APP_DIR, out)
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write(html)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# 命令
+# --------------------------------------------------------------------------- #
+def do_sample(cfg: dict, sec: dict, quiet: bool = False) -> dict:
+    conn = db_connect(cfg)
+    result = fetch_balance(cfg, sec)
+    ts = int(time.time())
+    stored = insert_sample(conn, ts, result["balance"], result["raw"], result["ok"])
+    if cfg["storage"].get("csv_mirror", True):
+        csv_mirror(ts, result["balance"], result["raw"], result["ok"])
+
+    if result["ok"]:
+        log("采样成功：¥%.2f%s%s" % (result["balance"],
+                                    "（已自动重新登录）" if result["relogin"] else "",
+                                    "" if stored else "（同一秒重复，已忽略）"))
+        if not quiet:
+            print("余额 ¥%.2f  @ %s" % (result["balance"], iso(datetime.fromtimestamp(ts, TZ_LOCAL))))
+    else:
+        log("采样失败：%s" % result["error"])
+        if not quiet:
+            print("采样失败：%s" % result["error"], file=sys.stderr)
+
+    fired = check_alerts(conn, cfg, result["balance"], result["ok"], result["error"])
+    out = render_dashboard(conn, cfg)
+    conn.close()
+    if not quiet:
+        if fired:
+            print("已触发提醒：%s" % ", ".join(fired))
+        print("曲线已更新：%s" % out)
+    return result
+
+
+def cmd_fetch(args) -> int:
+    cfg, sec = load_config(), load_secrets()
+    result = do_sample(cfg, sec, quiet=args.quiet)
+    return 0 if result["ok"] else 2
+
+
+def cmd_run(args) -> int:
+    """前台常驻循环（不想用 launchd 时使用），整点后 5 分钟采样。"""
+    cfg, sec = load_config(), load_secrets()
+    interval = max(1, int(cfg["sampling"]["interval_minutes"]))
+    step = interval * 60
+    print("常驻模式启动：每 %d 分钟采样一次，Ctrl-C 退出" % interval)
+    while True:
+        try:
+            do_sample(cfg, sec)
+        except Exception as exc:                          # noqa: BLE001
+            log("采样异常：%s" % exc)
+        now = time.time()
+        next_slot = (int(now) // step + 1) * step + 300      # 对齐到整点后 5 分钟
+        time.sleep(max(60, next_slot - now))
+
+
+def cmd_status(args) -> int:
+    cfg, sec = load_config(), load_secrets()
+    conn = db_connect(cfg)
+    threshold = float(cfg["alert"]["threshold_yuan"])
+    data = compute_stats(conn, threshold)
+    latest = data["latest"]
+    print("房间    : %s" % cfg["room"]["label"])
+    print("阈值    : ¥%.2f" % threshold)
+    print("采样间隔: %d 分钟" % int(cfg["sampling"]["interval_minutes"]))
+    print("数据库  : %s" % db_path(cfg))
+    print("凭据    : openid=%s unionid=%s token=%s" % (
+        mask(sec["openid"]), mask(sec["unionid"]), mask(sec["token"])))
+    if latest:
+        print("当前余额: ¥%.2f  (%s)" % (latest["balance"], latest["iso"]))
+        print("近7日均耗: ¥%.2f/天   预计可用: %s 天" % (
+            data["stats"]["avg_daily_7d"],
+            data["stats"]["days_left"] if data["stats"]["days_left"] is not None else "数据不足"))
+    else:
+        print("当前余额: 无有效采样")
+    print("有效采样: %d 条，起始于 %s" % (data["stats"]["count"], data["stats"]["first_iso"] or "—"))
+    print("连续失败: %d 次" % consecutive_failures(conn))
+    print("最近告警: " + ("无" if last_alert_ts(conn, "low_balance") is None else
+                         iso(datetime.fromtimestamp(last_alert_ts(conn, "low_balance"), TZ_LOCAL))))
+    conn.close()
+
+    try:
+        out = subprocess.run(["launchctl", "list"], capture_output=True, text=True, timeout=10).stdout
+        line = [row for row in out.splitlines() if "com.shuoli.balance-tracker" in row]
+        print("launchd : " + (line[0].strip() if line else "未安装（用 scripts/install_launchd.sh 安装）"))
+    except Exception:                                     # noqa: BLE001
+        print("launchd : 无法查询")
+    return 0
+
+
+def cmd_doctor(args) -> int:
+    """逐项自检，给交接/排障用。"""
+    ok_all = True
+    print("== 1. 配置文件 ==")
+    if os.path.exists(CONFIG_PATH):
+        cfg = load_config()
+        print("   OK  config.json（房间 %s）" % cfg["room"]["label"])
+    else:
+        print("   !!  缺少 config.json")
+        return 1
+
+    print("== 2. 凭据 ==")
+    sec = load_secrets()
+    for key in ("openid", "unionid"):
+        if sec.get(key):
+            print("   OK  %s = %s" % (key, mask(sec[key])))
+        else:
+            print("   !!  缺少 %s" % key)
+            ok_all = False
+    print("   ..  token = %s（失效会自动重登）" % mask(sec.get("token", "")))
+
+    print("== 3. 网络与接口 ==")
+    try:
+        status, _ = http_get(cfg["api"]["base"] + "/web-app/home/getShowBtn",
+                             client_headers(), cfg["api"]["timeout_seconds"])
+        print("   OK  网关可达（HTTP %s）" % status)
+    except Exception as exc:                              # noqa: BLE001
+        print("   !!  网关不可达：%s" % exc)
+        ok_all = False
+
+    print("== 4. 登录 + 查余额 ==")
+    try:
+        token = api_login(cfg, sec)
+        balance = api_balance(cfg, token)
+        print("   OK  登录成功，余额 ¥%.2f" % balance)
+    except Exception as exc:                              # noqa: BLE001
+        print("   !!  失败：%s" % exc)
+        ok_all = False
+
+    print("== 5. 数据库 ==")
+    try:
+        conn = db_connect(cfg)
+        count = conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
+        conn.close()
+        print("   OK  %s（%d 条记录）" % (db_path(cfg), count))
+    except Exception as exc:                              # noqa: BLE001
+        print("   !!  数据库异常：%s" % exc)
+        ok_all = False
+
+    print("== 6. 定时任务 ==")
+    try:
+        out = subprocess.run(["launchctl", "list"], capture_output=True, text=True, timeout=10).stdout
+        if "com.shuoli.balance-tracker" in out:
+            print("   OK  launchd 已加载")
+        else:
+            print("   ..  未安装（scripts/install_launchd.sh）")
+    except Exception:                                     # noqa: BLE001
+        print("   ..  无法查询 launchctl")
+
+    print("== 7. 提醒渠道 ==")
+    for channel in notify_channels(cfg):
+        print("   ..  %s" % channel)
+    print("   ..  首次使用 macOS 通知需在 系统设置 > 通知 中允许 Script Editor/osascript")
+
+    print("\n结论：" + ("全部通过" if ok_all else "存在失败项，见上方 !! 行"))
+    return 0 if ok_all else 1
+
+
+def cmd_login(args) -> int:
+    cfg, sec = load_config(), load_secrets()
+    token = api_login(cfg, sec)
+    balance = api_balance(cfg, token)
+    print("登录成功，token=%s，余额 ¥%.2f" % (mask(token), balance))
+    return 0
+
+
+def cmd_threshold(args) -> int:
+    cfg = load_config()
+    if args.value is None:
+        print("当前阈值：¥%.2f" % float(cfg["alert"]["threshold_yuan"]))
+        return 0
+    value = float(args.value)
+    if value < 0:
+        print("阈值不能为负", file=sys.stderr)
+        return 2
+    cfg["alert"]["threshold_yuan"] = value
+    save_config(cfg)
+    print("阈值已设为 ¥%.2f（立即生效，无需重启定时任务）" % value)
+    return 0
+
+
+def cmd_channels(args) -> int:
+    cfg = load_config()
+    if not args.values:
+        print("当前渠道：%s" % (cfg["alert"].get("channels") or []))
+        print("可选：macos_notify / feishu_webhook / stdout")
+        return 0
+    cfg["alert"]["channels"] = args.values
+    save_config(cfg)
+    print("提醒渠道已设为：%s" % cfg["alert"]["channels"])
+    return 0
+
+
+def cmd_webhook(args) -> int:
+    cfg = load_config()
+    cfg["alert"]["feishu_webhook"] = args.url or ""
+    save_config(cfg)
+    print("飞书 webhook 已%s" % ("设置" if args.url else "清空"))
+    return 0
+
+
+def cmd_export(args) -> int:
+    cfg = load_config()
+    conn = db_connect(cfg)
+    out = args.output or os.path.join(APP_DIR, "data", "balance-export.csv")
+    rows = conn.execute(
+        "SELECT ts_iso, ts, balance, ok, raw, source FROM samples ORDER BY ts").fetchall()
+    with open(out, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["ts_iso", "ts_unix", "balance_yuan", "ok", "raw", "source"])
+        for row in rows:
+            writer.writerow([row[0], row[1], "" if row[2] is None else "%.2f" % row[2], row[3], row[4], row[5]])
+    print("已导出 %d 条到 %s" % (len(rows), out))
+    conn.close()
+    return 0
+
+
+def cmd_render(args) -> int:
+    cfg = load_config()
+    conn = db_connect(cfg)
+    out = render_dashboard(conn, cfg)
+    conn.close()
+    print("已生成 %s" % out)
+    return 0
+
+
+def cmd_notify_test(args) -> int:
+    cfg = load_config()
+    results = notify(cfg, "余额监控测试", "这是一条测试提醒", "如果你看到这条通知，说明提醒链路是通的。")
+    print("推送结果：%s" % results)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tracker.py",
+        description="宿舍水电余额监控：每小时采样、长期记录、低余额提醒。",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    p_fetch = sub.add_parser("fetch", help="采一次余额并落盘、告警、刷新曲线（launchd 调用的就是这个）")
+    p_fetch.add_argument("-q", "--quiet", action="store_true", help="静默模式，仅写日志")
+    p_fetch.set_defaults(func=cmd_fetch)
+
+    p_run = sub.add_parser("run", help="前台常驻循环（不用 launchd 的替代方案）")
+    p_run.set_defaults(func=cmd_run)
+
+    p_status = sub.add_parser("status", help="查看当前余额、统计、定时任务状态")
+    p_status.set_defaults(func=cmd_status)
+
+    p_doctor = sub.add_parser("doctor", help="逐项自检：配置/凭据/网络/登录/数据库/定时")
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    p_login = sub.add_parser("login", help="强制重新登录（换取新 token 并验证余额）")
+    p_login.set_defaults(func=cmd_login)
+
+    p_th = sub.add_parser("threshold", help="查看或修改低余额阈值（元）")
+    p_th.add_argument("value", nargs="?", help="例如 20 或 35.5；不填则显示当前值")
+    p_th.set_defaults(func=cmd_threshold)
+
+    p_ch = sub.add_parser("channels", help="查看或设置提醒渠道")
+    p_ch.add_argument("values", nargs="*", help="macos_notify / feishu_webhook / stdout")
+    p_ch.set_defaults(func=cmd_channels)
+
+    p_wh = sub.add_parser("webhook", help="设置飞书群机器人 webhook")
+    p_wh.add_argument("url", nargs="?", help="飞书自定义机器人地址；不填则清空")
+    p_wh.set_defaults(func=cmd_webhook)
+
+    p_render = sub.add_parser("render", help="只重新生成 dashboard.html")
+    p_render.set_defaults(func=cmd_render)
+
+    p_export = sub.add_parser("export", help="导出全量 CSV")
+    p_export.add_argument("-o", "--output", help="输出路径")
+    p_export.set_defaults(func=cmd_export)
+
+    p_nt = sub.add_parser("notify-test", help="测试提醒渠道是否可用")
+    p_nt.set_defaults(func=cmd_notify_test)
+
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 0
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

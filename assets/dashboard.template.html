@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>宿舍水电余额 · __ROOM_LABEL__</title>
+<style>
+  :root{
+    --bg:#0e1116; --panel:#161b22; --panel2:#1b2229; --line:#242c37;
+    --text:#e6edf3; --muted:#8b949e; --faint:#5b6675;
+    --accent:#2dd4bf; --accent-dim:rgba(45,212,191,.14);
+    --warn:#f5a623; --bad:#ef5350;
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--text);}
+  body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",sans-serif;
+       font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased;}
+  .wrap{max-width:1080px;margin:0 auto;padding:28px 22px 44px;}
+
+  header{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px;justify-content:space-between;
+         border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:22px;}
+  .h-left h1{font-size:17px;font-weight:600;margin:0;letter-spacing:.2px;}
+  .h-left p{margin:4px 0 0;color:var(--muted);font-size:12.5px;}
+  .h-right{color:var(--faint);font-size:12px;text-align:right;}
+
+  .hero{display:flex;flex-wrap:wrap;gap:26px;align-items:flex-end;
+        background:linear-gradient(180deg,var(--panel2),var(--panel));
+        border:1px solid var(--line);border-radius:14px;padding:22px 24px;margin-bottom:16px;}
+  .hero .amt{font-size:44px;font-weight:650;letter-spacing:-1px;line-height:1;
+             font-variant-numeric:tabular-nums;}
+  .hero .amt span.cur{font-size:20px;font-weight:500;color:var(--muted);margin-right:4px;vertical-align:6px;}
+  .hero .sub{color:var(--muted);font-size:12.5px;margin-top:8px;}
+  .pill{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:5px 12px;font-size:12.5px;
+        border:1px solid transparent;white-space:nowrap;}
+  .pill i{width:7px;height:7px;border-radius:50%;display:inline-block;}
+  .pill.ok{color:var(--accent);background:var(--accent-dim);border-color:rgba(45,212,191,.3);}
+  .pill.ok i{background:var(--accent);}
+  .pill.warn{color:var(--warn);background:rgba(245,166,35,.12);border-color:rgba(245,166,35,.32);}
+  .pill.warn i{background:var(--warn);}
+  .pill.bad{color:var(--bad);background:rgba(239,83,80,.12);border-color:rgba(239,83,80,.32);}
+  .pill.bad i{background:var(--bad);}
+  .pill.none{color:var(--muted);background:rgba(139,148,158,.1);border-color:var(--line);}
+  .pill.none i{background:var(--muted);}
+
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:18px;}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;}
+  .card .k{color:var(--muted);font-size:12px;letter-spacing:.2px;}
+  .card .v{font-size:22px;font-weight:600;margin-top:6px;font-variant-numeric:tabular-nums;}
+  .card .v small{font-size:12px;font-weight:400;color:var(--muted);margin-left:3px;}
+  .card .n{color:var(--faint);font-size:11.5px;margin-top:5px;}
+
+  .chartbox{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 18px 12px;margin-bottom:18px;position:relative;}
+  .chart-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;}
+  .chart-head h2{font-size:14px;font-weight:600;margin:0;letter-spacing:.2px;}
+  .tabs{display:flex;gap:4px;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:3px;}
+  .tab{border:0;background:transparent;color:var(--muted);font-size:12px;padding:5px 11px;border-radius:7px;cursor:pointer;
+       font-family:inherit;transition:.15s;}
+  .tab:hover{color:var(--text);}
+  .tab.active{background:var(--panel2);color:var(--accent);}
+  canvas{display:block;width:100%;}
+  .tooltip{position:absolute;pointer-events:none;background:rgba(27,34,41,.97);border:1px solid var(--line);
+           border-radius:8px;padding:7px 10px;font-size:12px;line-height:1.45;white-space:nowrap;
+           opacity:0;transition:opacity .1s;box-shadow:0 6px 20px rgba(0,0,0,.4);z-index:3;}
+  .tooltip .t{font-variant-numeric:tabular-nums;font-weight:600;}
+
+  .tblbox{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px 6px;}
+  .tblbox h2{font-size:14px;font-weight:600;margin:0 0 10px;}
+  table{width:100%;border-collapse:collapse;font-size:12.5px;}
+  th{text-align:left;color:var(--muted);font-weight:500;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap;}
+  td{padding:7px 8px;border-bottom:1px solid rgba(36,44,55,.55);font-variant-numeric:tabular-nums;}
+  td.up{color:var(--accent);} td.down{color:var(--bad);}
+  .empty{color:var(--faint);padding:18px 4px;font-size:13px;}
+
+  footer{margin-top:22px;color:var(--faint);font-size:11.5px;line-height:1.7;border-top:1px solid var(--line);padding-top:14px;}
+  footer b{color:var(--muted);font-weight:500;}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="h-left">
+      <h1>__ROOM_LABEL__ · 水电余额</h1>
+      <p>每小时采样一次；上游数据每 2 小时同步，曲线呈阶梯状属正常现象</p>
+    </div>
+    <div class="h-right">
+      生成于 <span id="gen">—</span><br>
+      阈值 <span id="thTop">—</span>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div>
+      <div class="amt"><span class="cur">¥</span><span id="balance">—</span></div>
+      <div class="sub" id="balanceSub">—</div>
+    </div>
+    <div style="margin-left:auto;display:flex;flex-direction:column;gap:8px;align-items:flex-end;">
+      <span class="pill none" id="statusPill"><i></i><span>读取中</span></span>
+      <span class="pill none" id="failPill" style="display:none"><i></i><span>最近采样失败</span></span>
+    </div>
+  </section>
+
+  <section class="cards">
+    <div class="card"><div class="k">近 7 天日均消耗</div><div class="v" id="s1">—</div><div class="n">按余额下降累计估算</div></div>
+    <div class="card"><div class="k">近 24 小时消耗</div><div class="v" id="s2">—</div><div class="n">不含充值时段</div></div>
+    <div class="card"><div class="k">预计可用</div><div class="v" id="s3">—</div><div class="n" id="s3n">按近 7 日均耗推算</div></div>
+    <div class="card"><div class="k">有效采样</div><div class="v" id="s4">—</div><div class="n" id="s4n">起始时间</div></div>
+  </section>
+
+  <section class="chartbox">
+    <div class="chart-head">
+      <h2>余额曲线</h2>
+      <div class="tabs">
+        <button class="tab" data-w="24h">24 小时</button>
+        <button class="tab" data-w="7d">7 天</button>
+        <button class="tab" data-w="30d">30 天</button>
+        <button class="tab" data-w="all">全部</button>
+      </div>
+    </div>
+    <canvas id="chart" height="360"></canvas>
+    <div class="tooltip" id="tip"></div>
+  </section>
+
+  <section class="tblbox">
+    <h2>最近一次变动记录</h2>
+    <div id="changes"></div>
+  </section>
+
+  <footer>
+    <b>数据来源</b>：慧湖通小程序余额接口（getRoomBalance），仅读取本人房间数据。<br>
+    <b>注意</b>：上游显示余额每 2 小时同步一次，非实时；凌晨 0:00–2:00 为结算时段，此时段充值不到账。<br>
+    <div id="coverageNote" style="margin-top:8px;"></div>
+  </footer>
+</div>
+
+<script>
+const STATE = __STATE_JSON__;
+const WINDOWS = {"24h": 24*3600*1000, "7d": 7*24*3600*1000, "30d": 30*24*3600*1000, "all": Infinity};
+let win = WINDOWS[STATE.default_window] ? STATE.default_window : "30d";
+
+const el = (id) => document.getElementById(id);
+const fmt = (n, d=2) => (n === null || n === undefined) ? "—" : Number(n).toFixed(d);
+const fmtMoney = (n) => "¥" + fmt(n, 2);
+const stampOf = (s) => (s || "").slice(5, 16).replace("T", " ");
+
+/* ---------- 顶部概览 ---------- */
+function renderHeader(){
+  el("gen").textContent = STATE.generated_at;
+  el("thTop").textContent = fmtMoney(STATE.threshold);
+
+  const latest = STATE.latest;
+  const pill = el("statusPill");
+  if(!latest){
+    el("balance").textContent = "—";
+    el("balanceSub").textContent = "尚无有效采样，等待第一次抓取";
+    pill.className = "pill none"; pill.querySelector("span").textContent = "无数据";
+  } else {
+    el("balance").textContent = fmt(latest.balance, 2);
+    const th = STATE.threshold;
+    let cls, text;
+    if(latest.balance < th){ cls = "bad"; text = "余额告急，建议立即充值"; }
+    else if(latest.balance < th * 1.5){ cls = "warn"; text = "低于 1.5 倍阈值，留意余额"; }
+    else { cls = "ok"; text = "余额充足"; }
+    pill.className = "pill " + cls;
+    pill.querySelector("span").textContent = text;
+
+    const st = STATE.stats;
+    let sub = "采样于 " + stampOf(latest.iso);
+    if(st.days_left !== null && st.avg_daily_7d > 0){
+      sub += " · 按近 7 日均耗估算还可撑 " + st.days_left + " 天";
+    }
+    el("balanceSub").textContent = sub;
+  }
+
+  const fails = STATE.failures.filter(f => f.ts * 1000 >= Date.now() - 6*3600*1000);
+  if(fails.length){
+    el("failPill").style.display = "";
+    el("failPill").querySelector("span").textContent = "近 6 小时 " + fails.length + " 次采样失败";
+  }
+
+  const st = STATE.stats;
+  el("s1").innerHTML = st.avg_daily_7d > 0 ? fmtMoney(st.avg_daily_7d) + "<small>/天</small>" : "—";
+  el("s2").innerHTML = st.used_24h > 0 ? fmtMoney(st.used_24h) : "—";
+  el("s3").innerHTML = st.days_left !== null ? st.days_left + "<small>天</small>" : "—";
+  el("s3n").textContent = st.avg_daily_7d > 0 ? "按日均 " + fmtMoney(st.avg_daily_7d) + " 推算" : "数据不足";
+  el("s4").innerHTML = st.count + "<small>条</small>";
+  el("s4n").textContent = st.first_iso ? "起始于 " + stampOf(st.first_iso) : "尚无记录";
+
+  if(st.coverage_pct !== null && st.coverage_pct < 95){
+    el("coverageNote").textContent = "采样完整度约 " + st.coverage_pct + "%（Mac 休眠期间会漏采，属正常）。";
+  }
+  renderChanges();
+}
+
+/* ---------- 变动表 ---------- */
+function renderChanges(){
+  const box = el("changes");
+  const rows = STATE.changes;
+  if(!rows.length){ box.innerHTML = '<div class="empty">还没有余额变动记录（需要至少两次采样，且数值发生变化）。</div>'; return; }
+  let html = "<table><thead><tr><th>时间</th><th>变动</th><th>余额</th></tr></thead><tbody>";
+  for(const r of rows){
+    const sign = r.delta > 0 ? "+" : "";
+    const cls = r.delta > 0 ? "up" : "down";
+    html += "<tr><td>" + stampOf(r.iso) + "</td><td class='" + cls + "'>" + sign + fmt(r.delta, 2) +
+            "</td><td>" + fmtMoney(r.balance) + "</td></tr>";
+  }
+  html += "</tbody></table>";
+  box.innerHTML = html;
+}
+
+/* ---------- 曲线 ---------- */
+const canvas = el("chart");
+const ctx = canvas.getContext("2d");
+const tip = el("tip");
+let geom = null;
+
+function visiblePoints(){
+  const cutoff = win === "all" ? -Infinity : Date.now() - WINDOWS[win];
+  return STATE.samples.map(p => ({t: p[0] * 1000, b: p[1]})).filter(p => p.t >= cutoff);
+}
+
+function niceTicks(min, max, count){
+  const span = max - min;
+  if(span <= 0) return [min];
+  const raw = span / count;
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const steps = [1, 2, 2.5, 5, 10];
+  let step = mag;
+  for(const s of steps){ if(raw <= s * mag){ step = s * mag; break; } }
+  const out = [];
+  for(let v = Math.ceil(min / step) * step; v <= max + 1e-9; v += step) out.push(v);
+  return out;
+}
+
+function draw(){
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = canvas.clientWidth || 900;
+  const cssH = parseInt(canvas.getAttribute("height"), 10) || 360;
+  canvas.width = cssW * dpr; canvas.height = cssH * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  const pts = visiblePoints();
+  const pad = {l: 58, r: 16, t: 16, b: 32};
+  const W = cssW - pad.l - pad.r, H = cssH - pad.t - pad.b;
+
+  if(pts.length === 0){
+    ctx.fillStyle = "#5b6675";
+    ctx.font = "13px -apple-system, PingFang SC, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("该时间范围内没有采样数据", cssW / 2, cssH / 2);
+    geom = null;
+    return;
+  }
+
+  const t0 = pts[0].t;
+  const t1 = Math.max(pts[pts.length - 1].t, t0 + 3600 * 1000);
+  let bMin = Math.min(...pts.map(p => p.b), STATE.threshold);
+  let bMax = Math.max(...pts.map(p => p.b), STATE.threshold);
+  if(bMax - bMin < 1){ bMax = bMin + 1; }
+  const bPad = (bMax - bMin) * 0.12;
+  bMin -= bPad; bMax += bPad;
+
+  const X = (t) => pad.l + (t - t0) / (t1 - t0) * W;
+  const Y = (b) => pad.t + H - (b - bMin) / (bMax - bMin) * H;
+  geom = {X, Y, t0, t1, pad, W, H, pts};
+
+  // 网格 + 纵轴刻度
+  ctx.strokeStyle = "rgba(36,44,55,.7)";
+  ctx.lineWidth = 1;
+  ctx.font = "11px -apple-system, PingFang SC, sans-serif";
+  ctx.fillStyle = "#5b6675";
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  for(const v of niceTicks(bMin, bMax, 4)){
+    const y = Y(v);
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + W, y); ctx.stroke();
+    ctx.fillText("¥" + (Math.abs(v) >= 10 ? v.toFixed(0) : v.toFixed(1)), pad.l - 8, y);
+  }
+  // 横轴刻度
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  const xt = 4;
+  for(let i = 0; i <= xt; i++){
+    const t = t0 + (t1 - t0) * i / xt;
+    const d = new Date(t);
+    const label = (win === "24h")
+      ? String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0")
+      : (d.getMonth() + 1) + "/" + d.getDate() + " " + String(d.getHours()).padStart(2, "0") + ":00";
+    ctx.fillText(label, Math.min(Math.max(X(t), pad.l + 12), pad.l + W - 12), pad.t + H + 10);
+  }
+
+  // 阈值线
+  const thY = Y(STATE.threshold);
+  ctx.save();
+  ctx.setLineDash([5, 4]);
+  ctx.strokeStyle = "rgba(245,166,35,.55)";
+  ctx.beginPath(); ctx.moveTo(pad.l, thY); ctx.lineTo(pad.l + W, thY); ctx.stroke();
+  ctx.restore();
+  ctx.fillStyle = "rgba(245,166,35,.85)";
+  ctx.textAlign = "right"; ctx.textBaseline = "bottom";
+  ctx.fillText("阈值 " + fmtMoney(STATE.threshold), pad.l + W - 2, thY - 3);
+
+  // 折线（在超过 2 个采样间隔的空档处断开）
+  const gapLimit = Math.max(95 * 60 * 1000, (STATE.interval_minutes || 60) * 2.5 * 60 * 1000);
+  const segs = [];
+  let cur = [pts[0]];
+  for(let i = 1; i < pts.length; i++){
+    if(pts[i].t - pts[i - 1].t > gapLimit){ segs.push(cur); cur = [pts[i]]; }
+    else { cur.push(pts[i]); }
+  }
+  segs.push(cur);
+
+  for(const seg of segs){
+    if(seg.length < 2) continue;
+    const grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + H);
+    grad.addColorStop(0, "rgba(45,212,191,.20)");
+    grad.addColorStop(1, "rgba(45,212,191,.02)");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(X(seg[0].t), Y(seg[0].b));
+    for(const p of seg) ctx.lineTo(X(p.t), Y(p.b));
+    ctx.lineTo(X(seg[seg.length - 1].t), pad.t + H);
+    ctx.lineTo(X(seg[0].t), pad.t + H);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = "#2dd4bf";
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(X(seg[0].t), Y(seg[0].b));
+    for(const p of seg) ctx.lineTo(X(p.t), Y(p.b));
+    ctx.stroke();
+  }
+
+  // 采样点（点少时才画，避免糊成一片）
+  if(pts.length <= 220){
+    for(const p of pts){
+      ctx.beginPath();
+      ctx.arc(X(p.t), Y(p.b), 2.2, 0, Math.PI * 2);
+      ctx.fillStyle = p.b < STATE.threshold ? "rgba(239,83,80,.9)" : "rgba(45,212,191,.75)";
+      ctx.fill();
+    }
+  }
+
+  // 最新点强调
+  const last = pts[pts.length - 1];
+  ctx.beginPath();
+  ctx.arc(X(last.t), Y(last.b), 4.2, 0, Math.PI * 2);
+  ctx.fillStyle = last.b < STATE.threshold ? "#ef5350" : "#2dd4bf";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(14,17,22,.9)";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // 失败点（小红叉），最多标 40 个
+  const failPts = STATE.failures.filter(f => f.ts * 1000 >= t0 && f.ts * 1000 <= t1).slice(0, 40);
+  ctx.strokeStyle = "rgba(239,83,80,.55)";
+  ctx.lineWidth = 1.2;
+  for(const f of failPts){
+    const x = X(f.ts * 1000), y = pad.t + H - 6;
+    ctx.beginPath(); ctx.moveTo(x - 3, y - 3); ctx.lineTo(x + 3, y + 3);
+    ctx.moveTo(x + 3, y - 3); ctx.lineTo(x - 3, y + 3); ctx.stroke();
+  }
+}
+
+/* ---------- 悬浮提示 ---------- */
+canvas.addEventListener("mousemove", (ev) => {
+  if(!geom) return;
+  const rect = canvas.getBoundingClientRect();
+  const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+  const {X, Y, pad, W, pts} = geom;
+  if(mx < pad.l || mx > pad.l + W){ tip.style.opacity = 0; return; }
+
+  const t = geom.t0 + (mx - pad.l) / W * (geom.t1 - geom.t0);
+  let best = pts[0], dist = Infinity;
+  for(const p of pts){ const d = Math.abs(p.t - t); if(d < dist){ dist = d; best = p; } }
+
+  draw();
+  const bx = X(best.t), by = Y(best.b);
+  ctx.save();
+  ctx.setLineDash([3, 3]);
+  ctx.strokeStyle = "rgba(230,237,243,.35)";
+  ctx.beginPath(); ctx.moveTo(bx, pad.t); ctx.lineTo(bx, pad.t + geom.H); ctx.stroke();
+  ctx.restore();
+  ctx.beginPath(); ctx.arc(bx, by, 4.5, 0, Math.PI * 2);
+  ctx.fillStyle = best.b < STATE.threshold ? "#ef5350" : "#2dd4bf";
+  ctx.fill();
+
+  const d = new Date(best.t);
+  const stamp = d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") + "-" +
+                String(d.getDate()).padStart(2,"0") + " " + String(d.getHours()).padStart(2,"0") + ":" +
+                String(d.getMinutes()).padStart(2,"0");
+  tip.innerHTML = '<span class="t">' + fmtMoney(best.b) + '</span><br>' + stamp;
+  tip.style.opacity = 1;
+  const box = canvas.parentElement.getBoundingClientRect();
+  let left = ev.clientX - box.left + 14;
+  if(left + tip.offsetWidth > box.width - 8) left = ev.clientX - box.left - tip.offsetWidth - 14;
+  tip.style.left = left + "px";
+  tip.style.top = Math.max(8, ev.clientY - box.top - 44) + "px";
+});
+canvas.addEventListener("mouseleave", () => { tip.style.opacity = 0; if(geom) draw(); });
+
+/* ---------- 交互与响应 ---------- */
+document.querySelectorAll(".tab").forEach(btn => {
+  btn.classList.toggle("active", btn.dataset.w === win);
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    win = btn.dataset.w;
+    draw();
+  });
+});
+let rt = null;
+window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(draw, 120); });
+
+renderHeader();
+draw();
+
+// 每 5 分钟自动重载一次，让曲线跟上最新采样（文件模式同样有效）
+setInterval(() => { if(document.visibilityState === "visible") location.reload(); }, 300000);
+</script>
+</body>
+</html>
