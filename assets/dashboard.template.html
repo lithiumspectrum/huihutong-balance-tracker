@@ -237,12 +237,19 @@ function niceTicks(min, max, count){
   return out;
 }
 
+// 逻辑高度固定为 CSS 像素常量。原先从 canvas 的 height 属性回读，
+// 但下面又把该属性写成 cssH * dpr，于是每次 draw 都翻一倍（360→720→1440…），
+// 最终顶到引擎上限，canvas 变成 838 万像素高的一整块色块，曲线也看不见。
+const CHART_H = 360;
+
 function draw(){
   const dpr = window.devicePixelRatio || 1;
   const cssW = canvas.clientWidth || 900;
   if(cssW < 120){ requestAnimationFrame(draw); return; }
-  const cssH = parseInt(canvas.getAttribute("height"), 10) || 360;
-  canvas.width = cssW * dpr; canvas.height = cssH * dpr;
+  const cssH = CHART_H;
+  canvas.style.height = cssH + "px";          // 明确 CSS 高度，不让布局依赖 attribute
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.fillStyle = "#161b22";
   ctx.fillRect(0, 0, cssW, cssH);
@@ -279,10 +286,15 @@ function draw(){
   ctx.fillStyle = "#5b6675";
   ctx.textAlign = "right";
   ctx.textBaseline = "middle";
-  for(const v of niceTicks(bMin, bMax, 4)){
+  const ticks = niceTicks(bMin, bMax, 4);
+  // 小数位由刻度步长决定，避免出现 ¥0.0 与 ¥100 并存；浮点的 -0.0 也归正为 0
+  const tickStep = ticks.length > 1 ? Math.abs(ticks[1] - ticks[0]) : 1;
+  const tickDec = tickStep >= 1 ? 0 : (tickStep >= 0.1 ? 1 : 2);
+  for(const v of ticks){
     const y = Y(v);
     ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + W, y); ctx.stroke();
-    ctx.fillText("¥" + (Math.abs(v) >= 10 ? v.toFixed(0) : v.toFixed(1)), pad.l - 8, y);
+    const shown = Math.abs(v) < tickStep * 0.5 ? 0 : v;
+    ctx.fillText("¥" + shown.toFixed(tickDec), pad.l - 8, y);
   }
   // 横轴刻度
   ctx.textAlign = "center";
