@@ -61,7 +61,8 @@ launchctl kickstart -k "gui/$UID_NUM/$LABEL"
 
 echo "已安装：$PLIST_PATH"
 echo "解释器：$PYTHON"
-echo "触发规则：每小时第 5 分钟（StartCalendarInterval Minute=5），登录时补跑一次（RunAtLoad）"
+echo "触发规则：每小时第 5 分钟正常采样、第 35 分钟补采（StartCalendarInterval Minute=5/35）；"
+echo "          两档都跑 fetch --if-stale 40，距上次成功不足 40 分钟会自动跳过；登录时补跑一次（RunAtLoad）"
 echo
 echo "查看状态： launchctl print gui/$UID_NUM/$LABEL | head -30"
 echo "手动触发： launchctl kickstart -k gui/$UID_NUM/$LABEL"

@@ -13,7 +13,8 @@
 
 | 能力 | 实现 |
 |---|---|
-| 每小时采样 | macOS `launchd` 定时任务（LaunchAgent），每小时第 5 分钟触发；登录时补跑一次 |
+| 每小时采样 | macOS `launchd` 定时任务（LaunchAgent），每小时第 5 分钟正常采样、第 35 分钟补采（`--if-stale 40` 自动跳过多余的次数）；登录时补跑一次 |
+| 传输层重试 | 一次请求内部按 0/4/12 秒重试 3 次，DNS 失败或 TLS 被重置时自动消化；仍失败才记一条 |
 | 长期保存 | SQLite 主库 `data/balance.sqlite3` + 按月 CSV 镜像 `data/csv/balance-YYYY-MM.csv` |
 | 曲线 | `dashboard.html`，自包含 HTML + Canvas 手绘，双击即看，不联网不启动服务 |
 | 低余额提醒 | macOS 系统通知（默认）；可切换飞书群机器人 webhook |

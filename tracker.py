@@ -24,6 +24,7 @@ import csv
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -164,16 +165,68 @@ def mask(secret: str, keep: int = 6) -> str:
 # --------------------------------------------------------------------------- #
 # HTTP / 鉴权
 # --------------------------------------------------------------------------- #
-def http_get(url: str, headers: dict, timeout: int = 20) -> tuple:
+# 直连 opener：显式忽略系统代理。api.215123.cn 是境内服务，绕开代理可以少一层
+# 可能失效的环节（代理切换节点/重启时，TLS 会被直接重置，报 SSLEOFError）。
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+# 传输层重试节奏（秒）：立即试一次，再等 4 秒、12 秒各试一次，合计约 16 秒。
+# 只有 DNS 失败 / TLS 握手被中断 / 连接超时这类"管道问题"才重试，
+# HTTP 4xx/5xx 属于业务响应，原样返回，不重试。
+HTTP_RETRY_DELAYS = (0, 4, 12)
+
+
+def http_get(url: str, headers: dict, timeout: int = 20, retries=HTTP_RETRY_DELAYS) -> tuple:
     """返回 (http_status, body_text)。HTTP 4xx/5xx 也当作正常返回值，不抛异常。"""
     req = urllib.request.Request(url, headers=headers, method="GET")
+    attempts = len(retries)
+    last_exc = None
+    for i, delay in enumerate(retries):
+        if delay:
+            time.sleep(delay)
+        try:
+            with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8", "replace")
+        except (urllib.error.URLError, OSError) as exc:
+            last_exc = exc
+            if i + 1 < attempts:
+                log("网络异常，%d 秒后重试（第 %d/%d 次）：%s"
+                    % (retries[i + 1], i + 1, attempts, exc))
+    raise RuntimeError("网络请求失败（已重试 %d 次）：%s" % (attempts, last_exc))
+
+
+def transport_diag(base_url: str) -> str:
+    """报告"到上游这段路怎么走的"：解析到的 IP、实际出网网卡、Python 看到的代理。
+
+    失败时把这段写进日志，交接时不用猜是 DNS、代理还是网卡的问题。
+    """
+    parts = []
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode("utf-8", "replace")
-    except (urllib.error.URLError, OSError) as exc:
-        raise RuntimeError("网络请求失败：%s" % exc)
+        host = urllib.parse.urlsplit(base_url).hostname
+        infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+        ips = sorted({info[4][0] for info in infos})
+        parts.append("解析=%s" % ",".join(ips[:3]))
+    except OSError as exc:
+        parts.append("解析失败(%s)" % exc)
+    try:
+        proxies = urllib.request.getproxies()
+        parts.append("系统代理=%s" % (",".join(k for k in proxies if k) or "无"))
+    except Exception:                                      # noqa: BLE001
+        parts.append("系统代理=未知")
+    try:
+        iface = ""
+        for ip in ips[:1]:
+            out = subprocess.run(["route", "-n", "get", ip], capture_output=True,
+                                 text=True, timeout=5).stdout
+            for line in out.splitlines():
+                if "interface:" in line:
+                    iface = line.split(":")[1].strip()
+        if iface:
+            parts.append("出口网卡=%s" % iface)
+    except Exception:                                      # noqa: BLE001
+        pass
+    return "；".join(parts)
 
 
 def client_headers(token: str = "") -> dict:
@@ -270,8 +323,11 @@ def fetch_balance(cfg: dict, sec: dict) -> dict:
                 return {"ok": False, "balance": None, "raw": "login_failed",
                         "relogin": True, "error": "登录失败：%s" % login_exc}
         except Exception as exc:                          # noqa: BLE001
-            return {"ok": False, "balance": None, "raw": "error",
-                    "relogin": relogin, "error": str(exc)}
+            err = str(exc)
+            if "网络请求失败" in err:                       # 传输层问题，附上路径信息
+                err = "%s（%s）" % (err, transport_diag(cfg["api"]["base"]))
+            return {"ok": False, "balance": None, "raw": "network",
+                    "relogin": relogin, "error": err}
 
     return {"ok": False, "balance": None, "raw": "auth_failed",
             "relogin": relogin, "error": "重试后仍失败：%s" % last_error}
@@ -579,8 +635,17 @@ def check_alerts(conn, cfg: dict, balance, ok: bool, error: str) -> list:
         if fails >= int(alert_cfg.get("fail_alert_after", 3)):
             last = last_alert_ts(conn, "fetch_failed")
             if last is None or (now_ts - last) >= 12 * 3600:
-                message = ("连续 %d 次采样失败，最近错误：%s。请运行 `./tracker.py doctor` 检查凭据或网络。"
-                           % (fails, error or "未知"))
+                err = error or "未知"
+                if "网络请求失败" in err:
+                    hint = ("看起来是本机到上游的连接被中断（DNS 或 TLS 层），接口和凭据本身未必有问题；"
+                            "程序已自动重试，恢复后会自动补采。若反复出现，请检查 Tailscale 出口节点、"
+                            "代理 TUN 或 Wi-Fi 是否在熄屏时掉线。")
+                elif "登录失败" in err:
+                    hint = ("自动重新登录没成功。若同时手机能正常打开小程序，通常是上游对短时间反复登录"
+                            "做了限流，稍后会自动恢复，也可手动执行 `./tracker.py login`。")
+                else:
+                    hint = "请运行 `./tracker.py doctor` 逐项自检。"
+                message = "连续 %d 次采样失败，最近错误：%s。%s" % (fails, err, hint)
                 channels = notify(cfg, "余额采样失败", "连续 %d 次" % fails, message)
                 record_alert(conn, "fetch_failed", None, threshold,
                              ",".join(c[0] for c in channels), error)
@@ -658,6 +723,22 @@ def do_sample(cfg: dict, sec: dict, quiet: bool = False) -> dict:
 
 def cmd_fetch(args) -> int:
     cfg, sec = load_config(), load_secrets()
+
+    stale_min = getattr(args, "if_stale", 0) or 0
+    if stale_min:
+        # 补采模式：只有"距上次成功采样超过 stale_min 分钟"才真的去采。
+        # 正常运行时上一小时的 :05 已经采过（约 60 分钟），所以 :35 那次会跳过；
+        # 一旦 :05 失败，:35 就会补上这一格，避免曲线出现整整一小时的缺口。
+        conn = db_connect(cfg)
+        row = conn.execute("SELECT MAX(ts) FROM samples WHERE ok=1").fetchone()
+        conn.close()
+        last = row[0] if row and row[0] else None
+        age = (time.time() - last) / 60 if last else None
+        if age is not None and age < stale_min:
+            log("补采跳过：最近成功采样 %.0f 分钟前（阈值 %d 分钟）" % (age, stale_min))
+            return 0
+        log("补采触发：最近成功采样 %s" % ("无记录" if age is None else "%.0f 分钟前" % age))
+
     result = do_sample(cfg, sec, quiet=args.quiet)
     return 0 if result["ok"] else 2
 
@@ -741,6 +822,9 @@ def cmd_doctor(args) -> int:
     except Exception as exc:                              # noqa: BLE001
         print("   !!  网关不可达：%s" % exc)
         ok_all = False
+
+    print("== 3b. 传输路径 ==")
+    print("   ..  " + transport_diag(cfg["api"]["base"]))
 
     print("== 4. 登录 + 查余额 ==")
     try:
@@ -864,6 +948,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_fetch = sub.add_parser("fetch", help="采一次余额并落盘、告警、刷新曲线（launchd 调用的就是这个）")
     p_fetch.add_argument("-q", "--quiet", action="store_true", help="静默模式，仅写日志")
+    p_fetch.add_argument("--if-stale", type=int, default=0, metavar="MIN",
+                         help="仅在最近成功采样早于 MIN 分钟时才采（launchd 的补采用）")
     p_fetch.set_defaults(func=cmd_fetch)
 
     p_run = sub.add_parser("run", help="前台常驻循环（不用 launchd 的替代方案）")

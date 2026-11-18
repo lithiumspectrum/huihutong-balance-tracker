@@ -2,7 +2,11 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   launchd 用户级定时任务模板（由 scripts/install_launchd.sh 填充占位符后安装）。
-  StartCalendarInterval 的 Minute=5 表示"每小时的第 5 分钟"触发，一天 24 次。
+  StartCalendarInterval 有两档：每小时第 5 分钟正常采样，第 35 分钟做一次"补采"。
+  两个档位跑的是同一条命令（fetch --if-stale 40）：
+    第 5 分立触发时，距上次成功已约 60 分钟 → 照常采；
+    第 35 分时，距上次成功仅约 30 分钟 → 自动跳过；
+    若第 5 分那次失败，第 35 分就会看到 90 分钟的空档 → 补采一次，避免曲线上缺整小时。
   Mac 处于睡眠时错过的触发，会在唤醒后补跑一次（launchd 的 coalescing 行为）。
 -->
 <plist version="1.0">
@@ -16,16 +20,24 @@
         <string>__APP_DIR__/tracker.py</string>
         <string>fetch</string>
         <string>--quiet</string>
+        <string>--if-stale</string>
+        <string>40</string>
     </array>
 
     <key>WorkingDirectory</key>
     <string>__APP_DIR__</string>
 
     <key>StartCalendarInterval</key>
-    <dict>
-        <key>Minute</key>
-        <integer>5</integer>
-    </dict>
+    <array>
+        <dict>
+            <key>Minute</key>
+            <integer>5</integer>
+        </dict>
+        <dict>
+            <key>Minute</key>
+            <integer>35</integer>
+        </dict>
+    </array>
 
     <key>RunAtLoad</key>
     <true/>
