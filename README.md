@@ -19,6 +19,7 @@
 | 曲线 | `dashboard.html`，自包含 HTML + Canvas 手绘，双击即看，不联网不启动服务 |
 | 低余额提醒 | macOS 系统通知（默认）；可切换飞书群机器人 webhook |
 | 免人工维护 | token 失效时用 openid/unionId 自动重新登录，无需重新抓包 |
+| 连接复用 | 窗口内复用同一条 HTTPS 长连接（keep-alive）与同一个 token，120 次采样只握手一次，实测复用 ~50 ms / 新建 ~124 ms |
 | 故障可见 | 连续 3 次采样失败会提醒；`doctor` 一键自检 |
 
 ## 2. 目录结构

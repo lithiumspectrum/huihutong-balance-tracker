@@ -20,12 +20,15 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import csv
+import http.client
 import json
 import os
 import shutil
 import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import time
@@ -170,9 +173,60 @@ def mask(secret: str, keep: int = 6) -> str:
 # --------------------------------------------------------------------------- #
 # HTTP / 鉴权
 # --------------------------------------------------------------------------- #
-# 直连 opener：显式忽略系统代理。api.215123.cn 是境内服务，绕开代理可以少一层
-# 可能失效的环节（代理切换节点/重启时，TLS 会被直接重置，报 SSLEOFError）。
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# 直连 + 长连接复用。
+#
+# 为什么要自己管连接，而不是用 urllib：
+#   urllib 每发一次请求都会新建 TCP 连接、重做一遍 TLS 握手，并在请求结束后
+#   发送 Connection: close 关闭连接。全天每小时 1 次时这无所谓，但结算窗口内
+#   每 30 秒一次（120 次/小时）就意味着 120 次完整握手——握手包在 30 秒节拍上
+#   高度规律，正是风控最敏感的特征之一；同时也白扔了本可以复用的会话。
+#
+# 现在的做法：按 (scheme, host) 缓存 http.client 连接，HTTP/1.1 默认 keep-alive，
+# 一次握手服务整批请求。对端若主动关闭空闲连接，下次请求会抛 ConnectionReset/
+# RemoteDisconnected，捕获后丢弃该连接、新建一条重试，对上层完全透明。
+_CONN_CACHE = {}
+_CONN_STATS = {"new": 0, "reuse": 0}
+_SSL_CONTEXT = ssl.create_default_context()      # 建一次，重连时复用（含根证书解析结果）
+
+
+def _http_conn(url: str, timeout: int) -> tuple:
+    """返回 (connection, key, is_new)。连接按 (scheme, netloc) 复用。"""
+    parts = urllib.parse.urlsplit(url)
+    key = (parts.scheme, parts.netloc)
+    conn = _CONN_CACHE.get(key)
+    if conn is not None:
+        return conn, key, False
+    if parts.scheme == "https":
+        conn = http.client.HTTPSConnection(parts.netloc, timeout=timeout,
+                                           context=_SSL_CONTEXT)
+    else:
+        conn = http.client.HTTPConnection(parts.netloc, timeout=timeout)
+    _CONN_CACHE[key] = conn
+    return conn, key, True
+
+
+def _drop_conn(key) -> None:
+    """丢弃一条连接（对端关闭、TLS 被 reset、超时后都走这里）。"""
+    conn = _CONN_CACHE.pop(key, None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:                                  # noqa: BLE001
+            pass
+
+
+@atexit.register
+def _close_conns() -> None:
+    for key in list(_CONN_CACHE.keys()):
+        _drop_conn(key)
+
+
+def conn_stats() -> dict:
+    """本次进程内的连接复用统计（watch 结束时打印，便于确认真的复用了）。"""
+    total = _CONN_STATS["new"] + _CONN_STATS["reuse"]
+    rate = (_CONN_STATS["reuse"] / total * 100) if total else 0.0
+    return {"new": _CONN_STATS["new"], "reuse": _CONN_STATS["reuse"],
+            "total": total, "reuse_pct": round(rate, 1)}
 
 # 传输层重试节奏（秒）：立即试一次，再等 4 秒、12 秒各试一次，合计约 16 秒。
 # 只有 DNS 失败 / TLS 握手被中断 / 连接超时这类"管道问题"才重试，
@@ -181,23 +235,39 @@ HTTP_RETRY_DELAYS = (0, 4, 12)
 
 
 def http_get(url: str, headers: dict, timeout: int = 20, retries=HTTP_RETRY_DELAYS) -> tuple:
-    """返回 (http_status, body_text)。HTTP 4xx/5xx 也当作正常返回值，不抛异常。"""
-    req = urllib.request.Request(url, headers=headers, method="GET")
+    """返回 (http_status, body_text)。HTTP 4xx/5xx 也当作正常返回值，不抛异常。
+
+    连接复用：同一 host 的请求共用一条 keep-alive 连接；只有传输层出错时
+    才丢弃并重建。命中复用与新建的次数记在 _CONN_STATS。
+    """
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path + (("?" + parts.query) if parts.query else "")
     attempts = len(retries)
     last_exc = None
-    for i, delay in enumerate(retries):
-        if delay:
-            time.sleep(delay)
+    for i in range(attempts):
+        conn, key, is_new = _http_conn(url, timeout)
         try:
-            with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
-                return resp.status, resp.read().decode("utf-8", "replace")
-        except urllib.error.HTTPError as exc:
-            return exc.code, exc.read().decode("utf-8", "replace")
-        except (urllib.error.URLError, OSError) as exc:
+            conn.request("GET", path, headers=dict(headers))
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8", "replace")
+            _CONN_STATS["new" if is_new else "reuse"] += 1
+            # 对端声明 Connection: close 时，这条连接不能再用
+            if resp.will_close:
+                _drop_conn(key)
+            return resp.status, body
+        except (http.client.HTTPException, OSError) as exc:
+            _drop_conn(key)          # 半死连接不能复用，重建后重试
             last_exc = exc
-            if i + 1 < attempts:
-                log("网络异常，%d 秒后重试（第 %d/%d 次）：%s"
-                    % (retries[i + 1], i + 1, attempts, exc))
+            if i + 1 >= attempts:
+                break
+            if not is_new:
+                # 复用的连接被对端关掉（idle timeout / RST）：属于已知良性情况，
+                # 立刻重建重试，不必吃 4 秒退避——窗口内每 30 秒一个点，等不起。
+                log("复用连接已失效，立即重建重试：%s" % exc)
+                continue
+            log("网络异常，%d 秒后重试（第 %d/%d 次）：%s"
+                % (retries[i + 1], i + 1, attempts, exc))
+            time.sleep(retries[i + 1])
     raise RuntimeError("网络请求失败（已重试 %d 次）：%s" % (attempts, last_exc))
 
 
@@ -861,8 +931,11 @@ def cmd_watch(args) -> int:
         conn = db_connect(cfg)
         render_dashboard(conn, cfg)
         conn.close()
-        log("窗口采样结束：%d 次采样，重登 %d 次" % (total, relogins))
-        print("本次共采 %d 次，曲线已刷新" % total)
+        st = conn_stats()
+        log("窗口采样结束：%d 次采样，重登 %d 次，连接新建 %d / 复用 %d（%.0f%%）"
+            % (total, relogins, st["new"], st["reuse"], st["reuse_pct"]))
+        print("本次共采 %d 次（连接新建 %d 条、复用 %d 次，复用率 %.0f%%），曲线已刷新"
+              % (total, st["new"], st["reuse"], st["reuse_pct"]))
     return 0
 
 
