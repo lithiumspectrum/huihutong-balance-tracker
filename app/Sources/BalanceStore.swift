@@ -162,7 +162,6 @@ final class BalanceStore {
         }
         let now = Date()
         var used7 = 0.0, usedDay = 0.0
-        var spanStart: Date?
         var rows: [ChangeItem] = []
 
         for index in 1..<samples.count {
@@ -175,12 +174,15 @@ final class BalanceStore {
             }
             guard delta < 0 else { continue }
             if current.date >= now.addingTimeInterval(-86400) { usedDay += -delta }
-            if current.date >= now.addingTimeInterval(-7 * 86400) {
-                used7 += -delta
-                if spanStart == nil { spanStart = previous.date }
-            }
+            if current.date >= now.addingTimeInterval(-7 * 86400) { used7 += -delta }
         }
-        let spanDays = max(1.0, now.timeIntervalSince(spanStart ?? now) / 86400.0)
+        // 分母用"已观测天数"（首条样本到现在），而不是"首次出现下降"那天：
+        // 计费集中在上午，某天没花钱就没有下降事件，按"首次下降"起算会把那天整段漏掉，
+        // 等于把两天的钱摊到一天上，日均被高估近一倍（实测 ¥22.8 vs 实际 ¥14）。
+        let coverageDays = samples.count > 1
+            ? now.timeIntervalSince(samples[0].date) / 86400.0
+            : 0
+        let spanDays = max(1.0, min(7.0, coverageDays))
         avgDaily = used7 > 0 ? used7 / spanDays : 0
         used24h = usedDay
         daysLeft = avgDaily > 0 ? last.value / avgDaily : nil

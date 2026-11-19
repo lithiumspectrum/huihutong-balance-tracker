@@ -460,18 +460,22 @@ def compute_stats(conn, threshold: float) -> dict:
     latest = samples[-1] if samples else None
     now_ts = int(time.time())
 
-    # 最近 7 天消耗：只累加"下降"，充值（上升）不计入
+    # 最近 7 天消耗：只累加"下降"，充值（上升）不计入。
+    # 分母必须是"已经观测了多少天"，不能是"从第一次出现下降算起"：
+    # 计费集中在上午，某天没花钱就没有下降事件，一旦按"首次下降"起算，
+    # 这一天会被整段丢掉，把两天的消耗摊到一天上（实测算出 ¥22.8，实际约 ¥14）。
+    window_start = (max(samples[0][0], now_ts - 7 * 86400) if samples else now_ts)
     used_7d = 0.0
-    span_start = None
     for i in range(1, len(samples)):
         ts, balance = samples[i]
+        if ts < window_start:
+            continue
         delta = balance - samples[i - 1][1]
-        if ts >= now_ts - 7 * 86400 and delta < 0:
+        if delta < 0:
             used_7d += -delta
-            if span_start is None:
-                span_start = samples[i - 1][0]
-    elapsed_days = 7.0 if span_start is None else max(1.0, (now_ts - span_start) / 86400.0)
-    avg_daily = used_7d / elapsed_days if used_7d > 0 else 0.0
+    observed_days = (max(1.0, min(7.0, (now_ts - window_start) / 86400.0))
+                     if samples else 7.0)
+    avg_daily = used_7d / observed_days if used_7d > 0 else 0.0
 
     used_24h = 0.0
     for i in range(1, len(samples)):
