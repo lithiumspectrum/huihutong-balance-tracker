@@ -51,7 +51,12 @@ TZ_LOCAL = timezone(timedelta(hours=8))   # Asia/Shanghai，无夏令时
 DEFAULT_CONFIG = {
     "room": {"label": "未命名房间", "apartment_id": 16, "room_id": ""},
     "api": {"base": "https://api.215123.cn", "timeout_seconds": 20},
-    "sampling": {"interval_minutes": 60},
+    "sampling": {
+        "interval_minutes": 60,
+        # 计费只在每天 8:00–9:00 结算，这一小时密集采样；其余时间不请求，
+        # 充值后手动点 App 的"立即采样"补一笔即可。
+        "window": {"start": "08:00", "end": "09:00", "interval_seconds": 30},
+    },
     "alert": {
         "threshold_yuan": 20,
         "channels": ["macos_notify"],
@@ -291,10 +296,11 @@ def api_balance(cfg: dict, token: str) -> float:
     return parse_money(payload.get("result"))
 
 
-def fetch_balance(cfg: dict, sec: dict) -> dict:
+def fetch_balance(cfg: dict, sec: dict, allow_login: bool = True) -> dict:
     """
     采一次余额。返回 {"ok": bool, "balance": float|None, "raw": str, "relogin": bool, "error": str}
     策略：先用手上的 token；被判定为鉴权失效（result 非数字）就重新登录并重试一次。
+    allow_login=False 时只采样不重登（密集采样期间用来限制"顶号"次数）。
     """
     relogin = False
     last_error = ""
@@ -315,6 +321,9 @@ def fetch_balance(cfg: dict, sec: dict) -> dict:
         except ValueError as exc:
             # result="--"：token 失效（可能被小程序顶号）
             last_error = "鉴权失效（%s）" % exc
+            if not allow_login:
+                return {"ok": False, "balance": None, "raw": "auth_failed",
+                        "relogin": relogin, "error": "鉴权失效（密集采样期间不重登）"}
             log("token 疑似失效，尝试重新登录")
             relogin = True
             try:
@@ -696,9 +705,10 @@ def render_dashboard(conn, cfg: dict) -> str:
 # --------------------------------------------------------------------------- #
 # 命令
 # --------------------------------------------------------------------------- #
-def do_sample(cfg: dict, sec: dict, quiet: bool = False) -> dict:
+def do_sample(cfg: dict, sec: dict, quiet: bool = False,
+              render: bool = True, allow_login: bool = True) -> dict:
     conn = db_connect(cfg)
-    result = fetch_balance(cfg, sec)
+    result = fetch_balance(cfg, sec, allow_login=allow_login)
     ts = int(time.time())
     stored = insert_sample(conn, ts, result["balance"], result["raw"], result["ok"])
     if cfg["storage"].get("csv_mirror", True):
@@ -716,12 +726,13 @@ def do_sample(cfg: dict, sec: dict, quiet: bool = False) -> dict:
             print("采样失败：%s" % result["error"], file=sys.stderr)
 
     fired = check_alerts(conn, cfg, result["balance"], result["ok"], result["error"])
-    out = render_dashboard(conn, cfg)
+    out = render_dashboard(conn, cfg) if render else None
     conn.close()
     if not quiet:
         if fired:
             print("已触发提醒：%s" % ", ".join(fired))
-        print("曲线已更新：%s" % out)
+        if out:
+            print("曲线已更新：%s" % out)
     return result
 
 
@@ -763,6 +774,159 @@ def cmd_run(args) -> int:
         time.sleep(max(60, next_slot - now))
 
 
+def _parse_hhmm(value: str) -> tuple:
+    """把 "08:00" 解析成 (8, 0)，同时容忍中文冒号。"""
+    parts = value.replace("：", ":").strip().split(":")
+    return int(parts[0]), int(parts[1]) if len(parts) > 1 else 0
+
+
+def cmd_watch(args) -> int:
+    """结算窗口密集采样：默认每天 08:00–09:00 每 30 秒一次。
+
+    只在这一个小时内请求，是因为实测扣费集中发生在 8–9 点结算阶段；
+    全天每小时轮询既没有信息量，又平白增加被上游限流的机会。
+    """
+    cfg, sec = load_config(), load_secrets()
+    win = (cfg.get("sampling") or {}).get("window") or {}
+    start_hm = _parse_hhmm(args.start or win.get("start") or "08:00")
+    end_hm = _parse_hhmm(args.end or win.get("end") or "09:00")
+    every = max(10, int(args.every or win.get("interval_seconds") or 30))
+
+    now = now_local()
+    start = now.replace(hour=start_hm[0], minute=start_hm[1], second=0, microsecond=0)
+    end = now.replace(hour=end_hm[0], minute=end_hm[1], second=0, microsecond=0)
+    if end <= start:
+        end += timedelta(days=1)
+
+    if args.once:                        # 手动测试：采一次就走
+        result = do_sample(cfg, sec, quiet=args.quiet)
+        return 0 if result["ok"] else 2
+
+    # launchd 定在 07:58 触发，留出容错；提前到得太早（>10 分钟）就当作跑错时间
+    if now < start and (start - now) <= timedelta(minutes=10):
+        wait = (start - now).total_seconds()
+        print("距窗口开始还有 %.0f 秒，等待中…（Ctrl-C 退出）" % wait)
+        try:
+            time.sleep(max(0, wait))
+        except KeyboardInterrupt:
+            print("\n已取消")
+            return 0
+        now = now_local()
+
+    if not (start <= now < end):         # 不在窗口
+        conn = db_connect(cfg)
+        have = conn.execute("SELECT COUNT(*) FROM samples WHERE ok=1 AND ts>=? AND ts<?",
+                            (int(start.timestamp()), int(end.timestamp()))).fetchone()[0]
+        conn.close()
+        # 睡过了窗口：当天一条都没采到，且离结束不到 6 小时，就补一笔代表当天
+        if now >= end and have == 0 and now < end + timedelta(hours=6):
+            print("窗口已结束（%s–%s），补采一次" % (start.strftime("%H:%M"), end.strftime("%H:%M")))
+            do_sample(cfg, sec, quiet=args.quiet)
+            return 0
+        print("不在采样窗口（%s–%s），跳过" % (start.strftime("%H:%M"), end.strftime("%H:%M")))
+        return 0
+
+    total = relogins = fails = 0
+    print("窗口采样：%s – %s，每 %d 秒一次（Ctrl-C 停止）"
+          % (start.strftime("%m-%d %H:%M"), end.strftime("%H:%M"), every))
+    try:
+        while True:
+            if now_local() >= end:
+                break
+            # 重登会顶掉手机上的小程序登录态，一小时最多重登 3 次
+            result = do_sample(cfg, sec, quiet=True, render=False,
+                               allow_login=(relogins < 3))
+            total += 1
+            if result.get("relogin"):
+                relogins += 1
+            if result["ok"]:
+                fails = 0
+                if not args.quiet:
+                    print("  %s  ¥%.2f" % (now_local().strftime("%H:%M:%S"), result["balance"]))
+            else:
+                fails += 1
+                if not args.quiet:
+                    print("  %s  失败：%s" % (now_local().strftime("%H:%M:%S"),
+                                            str(result["error"])[:70]))
+            if relogins >= 3 and fails >= 5:
+                print("重登次数已用完且持续失败，提前结束本次窗口")
+                break
+            nxt = (int(time.time()) // every + 1) * every
+            wait = nxt - time.time()
+            if wait > 0:
+                time.sleep(wait)
+    except KeyboardInterrupt:
+        print("\n已手动停止")
+    finally:
+        conn = db_connect(cfg)
+        render_dashboard(conn, cfg)
+        conn.close()
+        log("窗口采样结束：%d 次采样，重登 %d 次" % (total, relogins))
+        print("本次共采 %d 次，曲线已刷新" % total)
+    return 0
+
+
+def cmd_analyze(args) -> int:
+    """按天拆出每一次余额变动，便于倒推计费规则（哪天、几点、扣几次、每次多少）。"""
+    cfg = load_config()
+    days = max(1, int(args.days or 7))
+    cutoff = int(time.time()) - days * 86400
+    conn = db_connect(cfg)
+    rows = conn.execute("SELECT ts, ts_iso, balance FROM samples WHERE ok=1 AND ts>=? ORDER BY ts",
+                        (cutoff,)).fetchall()
+    fails = conn.execute("SELECT COUNT(*) FROM samples WHERE ok=0 AND ts>=?",
+                         (cutoff,)).fetchone()[0]
+    conn.close()
+
+    changes = []
+    prev = None
+    for ts, ts_iso, balance in rows:
+        if prev is not None:
+            delta = round(balance - prev, 2)
+            if abs(delta) >= 0.005:
+                changes.append({"ts": ts, "iso": ts_iso, "delta": delta})
+        prev = balance
+
+    by_day = {}
+    for item in changes:
+        by_day.setdefault(item["iso"][:10], []).append(item)
+
+    print("统计范围：最近 %d 天（有效样本 %d 条，失败 %d 次）" % (days, len(rows), fails))
+    spends, gaps = [], []
+    for day in sorted(by_day):
+        items = by_day[day]
+        used = sum(-c["delta"] for c in items if c["delta"] < 0)
+        added = sum(c["delta"] for c in items if c["delta"] > 0)
+        print("\n%s   扣费 %d 次   合计 ¥%.2f%s"
+              % (day, len([c for c in items if c["delta"] < 0]), used,
+                 ("   充值 +¥%.2f" % added) if added > 0 else ""))
+        prev_ts = None
+        for c in items:
+            if c["delta"] < 0:
+                spends.append(-c["delta"])
+            if prev_ts is not None and c["delta"] < 0:
+                gaps.append((c["ts"] - prev_ts) / 60.0)
+            prev_ts = c["ts"]
+            print("    %s    %+.2f" % (c["iso"][11:19], c["delta"]))
+    if not changes:
+        print("\n这段时间没有余额变动（或样本不足）。")
+        return 0
+
+    if spends:
+        ordered = sorted(spends)
+        n = len(ordered)
+        mid = ordered[n // 2] if n % 2 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2
+        print("\n单次扣费 %d 笔：最小 ¥%.2f / 中位 ¥%.2f / 最大 ¥%.2f / 平均 ¥%.2f"
+              % (n, min(spends), mid, max(spends), sum(spends) / n))
+    if gaps:
+        ordered = sorted(gaps)
+        n = len(ordered)
+        mid = ordered[n // 2] if n % 2 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2
+        print("相邻扣费间隔 %d 个：最短 %.0f 分 / 中位 %.0f 分 / 最长 %.0f 分"
+              % (n, min(gaps), mid, max(gaps)))
+    return 0
+
+
 def cmd_status(args) -> int:
     cfg, sec = load_config(), load_secrets()
     conn = db_connect(cfg)
@@ -771,7 +935,12 @@ def cmd_status(args) -> int:
     latest = data["latest"]
     print("房间    : %s" % cfg["room"]["label"])
     print("阈值    : ¥%.2f" % threshold)
-    print("采样间隔: %d 分钟" % int(cfg["sampling"]["interval_minutes"]))
+    win = (cfg.get("sampling") or {}).get("window") or {}
+    if win.get("start") and win.get("end"):
+        print("采样策略: 每天 %s–%s 每 %d 秒密集采样，其余时间手动补采"
+              % (win["start"], win["end"], int(win.get("interval_seconds") or 30)))
+    else:
+        print("采样间隔: %d 分钟" % int(cfg["sampling"]["interval_minutes"]))
     print("数据库  : %s" % db_path(cfg))
     print("凭据    : openid=%s unionid=%s token=%s" % (
         mask(sec["openid"]), mask(sec["unionid"]), mask(sec["token"])))
@@ -958,6 +1127,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="前台常驻循环（不用 launchd 的替代方案）")
     p_run.set_defaults(func=cmd_run)
+
+    p_watch = sub.add_parser("watch", help="结算窗口密集采样（默认 08:00–09:00 每 30 秒一次）")
+    p_watch.add_argument("-q", "--quiet", action="store_true", help="静默模式，仅写日志")
+    p_watch.add_argument("--start", help="窗口开始，HH:MM（默认取 config.json）")
+    p_watch.add_argument("--end", help="窗口结束，HH:MM")
+    p_watch.add_argument("--every", type=int, help="采样间隔（秒）")
+    p_watch.add_argument("--once", action="store_true", help="只采一次就退出（手动测试用）")
+    p_watch.set_defaults(func=cmd_watch)
+
+    p_analyze = sub.add_parser("analyze", help="按天拆分扣费明细，倒推计费规则")
+    p_analyze.add_argument("--days", type=int, default=7, help="统计最近多少天（默认 7）")
+    p_analyze.set_defaults(func=cmd_analyze)
 
     p_status = sub.add_parser("status", help="查看当前余额、统计、定时任务状态")
     p_status.set_defaults(func=cmd_status)

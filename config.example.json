@@ -10,11 +10,18 @@
     "timeout_seconds": 20
   },
   "sampling": {
-    "interval_minutes": 60
+    "interval_minutes": 60,
+    "window": {
+      "start": "08:00",
+      "end": "09:00",
+      "interval_seconds": 30
+    }
   },
   "alert": {
     "threshold_yuan": 20,
-    "channels": ["macos_notify"],
+    "channels": [
+      "macos_notify"
+    ],
     "cooldown_hours": 6,
     "notify_on_recovery": true,
     "fail_alert_after": 3,

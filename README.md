@@ -1,6 +1,6 @@
 # 慧湖通宿舍水电余额监控（huihutong-balance-tracker）
 
-每小时抓一次宿舍水电余额，**长期存档**并画成曲线，余额低于阈值时给你推送提醒。
+每天在结算时段（08:00–09:00）密集抓取宿舍水电余额，**长期存档**并画成曲线，余额低于阈值时给你推送提醒。
 
 - 上游接口与踩坑细节见 [`docs/API.md`](docs/API.md)（交接必读）
 - 程序结构与设计取舍见 [`docs/DESIGN.md`](docs/DESIGN.md)
@@ -13,7 +13,7 @@
 
 | 能力 | 实现 |
 |---|---|
-| 每小时采样 | macOS `launchd` 定时任务（LaunchAgent），每小时第 5 分钟正常采样、第 35 分钟补采（`--if-stale 40` 自动跳过多余的次数）；登录时补跑一次 |
+| 每日结算窗口采样 | macOS `launchd` 定时任务（LaunchAgent）每天 07:58 触发，脚本等到 08:00 后在整个结算小时内**每 30 秒采一次**（约 120 条），采完刷新曲线退出；其余时间不请求，充值后手动点 App 的「立即采样」 |
 | 传输层重试 | 一次请求内部按 0/4/12 秒重试 3 次，DNS 失败或 TLS 被重置时自动消化；仍失败才记一条 |
 | 长期保存 | SQLite 主库 `data/balance.sqlite3` + 按月 CSV 镜像 `data/csv/balance-YYYY-MM.csv` |
 | 曲线 | `dashboard.html`，自包含 HTML + Canvas 手绘，双击即看，不联网不启动服务 |
@@ -64,7 +64,7 @@ cd app
 open /Applications/BalanceBar.app
 ```
 
-- **职责边界**：App 只读 `data/balance.sqlite3`（`import SQLite3`，只读打开），不写库、不负责采样；每小时采样仍由 launchd 的 `com.shuoli.balance-tracker` 完成，两者共享同一份数据。
+- **职责边界**：App 只读 `data/balance.sqlite3`（`import SQLite3`，只读打开），不写库、不负责采样；每日 8–9 点的窗口采样仍由 launchd 的 `com.shuoli.balance-tracker` 完成，两者共享同一份数据。
 - **界面**：`¥149.43` 大字余额、状态胶囊（余额充足 / 余额偏低 / 鉴权失败 / 无数据）、日均消耗 · 近 24 小时 · 预计可用三宫格、`NSBezierPath` 手绘曲线（24 小时 / 7 天 / 30 天 / 全部，含阈值虚线与最新采样点）、最近变动列表。
 - **交互**：`立即采样` 内部调 `tracker.py fetch`；`阈值 ¥20` 弹对话框改阈值（写回 `config.json`）；`完整页面` 打开 `dashboard.html`；`退出` 关闭 App（采样任务照常运行）。
 - **自启**：`~/Library/LaunchAgents/com.shuoli.balancebar.login.plist`，`RunAtLoad` + `LimitLoadToSessionType=Aqua`，仅在有图形登录会话时拉起。
@@ -88,7 +88,7 @@ chmod 600 secrets.json                    # chmod = change mode，600 = 仅本�
 git config core.hooksPath .githooks       # 启用凭据拦截钩子（clone 后必须执行一次）
 
 ./tracker.py doctor                       # 自检：配置/凭据/网络/登录/数据库
-./scripts/install_launchd.sh              # 安装每小时定时任务
+./scripts/install_launchd.sh              # 安装每日 8–9 点窗口采样任务
 ```
 
 ## 5. 常用命令
@@ -107,7 +107,9 @@ git config core.hooksPath .githooks       # 启用凭据拦截钩子（clone 后
 | `./tracker.py render` | 只重新生成 dashboard.html |
 | `./tracker.py export -o ~/Desktop/balance.csv` | 导出全量 CSV（备份/迁移用） |
 | `./tracker.py login` | 强制重新登录并验证余额 |
-| `./tracker.py run` | 前台常驻循环（不想用 launchd 时用，`Ctrl-C` 退出） |
+| `./tracker.py watch` | **结算窗口密集采样**：默认 08:00–09:00 每 30 秒一次（定时任务调用的就是它）；`--start/--end/--every` 可临时改，`--once` 只采一次 |
+| `./tracker.py analyze --days 7` | 按天列出**每一笔**扣费（时间 + 金额）、每天合计、单次金额分布、相邻间隔，用来倒推计费规则 |
+| `./tracker.py run` | 前台常驻循环（旧的整点模式，仅调试用，`Ctrl-C` 退出） |
 
 定时任务相关（术语：`launchctl` = **launch control**，macOS 的任务调度控制命令）：
 
@@ -150,15 +152,15 @@ tail -f logs/tracker.log                                        # tail -f：持�
 
 webhook 地址本身就是凭据（谁拿到谁能在群里发消息），它存在 `config.json`（已 gitignore）；`.githooks/pre-commit` 也会拦截形如 `open-apis/bot/v2/hook/<uuid>` 的地址被误提交。
 
-提醒有 **冷却时间**（默认 6 小时），余额长期偏低时不会每小时轰炸你；余额从下方回到阈值以上会发一条"已恢复"。
+提醒有 **冷却时间**（默认 6 小时），余额长期偏低时不会反复轰炸你；余额从下方回到阈值以上会发一条"已恢复"。
 
 ## 7. 数据可靠性
 
-- **长期保存**：SQLite 单文件，WAL 模式；一条记录约 60 字节，按每小时 1 条算，一年不到 0.6 MB。
+- **长期保存**：SQLite 单文件，WAL 模式；一条记录约 60 字节，按每天 120 条算，一年约 2.6 MB。
 - **双份冗余**：同一份数据同时追加到按月 CSV，SQLite 损坏也能从 CSV 重建。
 - **备份**：直接拷 `data/` 目录即可；或 `./tracker.py export` 出全量 CSV 存到别处。
-- **精度**：余额保留 2 位小数；上游数据每 2 小时同步一次，所以曲线是阶梯状，同一个值会连续出现 2 个小时——这是上游特性，不是程序问题。
-- **漏采**：Mac 睡眠期间不触发，唤醒后 launchd 会补跑一次（最多补 1 条）。`status` 里的"采样完整度"能看出漏了多少。
+- **精度**：余额保留 2 位小数。小程序文案写着"余额每 2 小时同步一次"，但实测**扣费集中在每天 8–9 点，且这一小时内会扣多次**（11-18 扣 3 次、11-19 扣 2 次），所以曲线在这一个小时里会有多个台阶，其余时段平坦——这是上游计费节奏，不是程序问题。
+- **漏采**：Mac 睡眠时 launchd 会在唤醒后补跑；如果整个窗口都睡过去了，`watch` 只补 1 条代表当天余额。`status` 里的"采样完整度"能看出漏了多少。
 
 ## 8. 安全
 
