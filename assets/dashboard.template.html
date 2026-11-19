@@ -59,6 +59,11 @@
   .tab:hover{color:var(--text);}
   .tab.active{background:var(--panel2);color:var(--accent);}
   canvas{display:block;width:100%;}
+  .legend{margin:10px 2px 0;color:var(--muted);font-size:12px;display:flex;flex-wrap:wrap;gap:16px;}
+  .legend span{display:inline-flex;align-items:center;}
+  .legend i{width:22px;height:0;margin-right:6px;}
+  .legend .solid{border-top:2px solid #2dd4bf;}
+  .legend .dashed{border-top:1px dashed rgba(122,160,200,.9);}
   .tooltip{position:absolute;pointer-events:none;background:rgba(27,34,41,.97);border:1px solid var(--line);
            border-radius:8px;padding:7px 10px;font-size:12px;line-height:1.45;white-space:nowrap;
            opacity:0;transition:opacity .1s;box-shadow:0 6px 20px rgba(0,0,0,.4);z-index:3;}
@@ -123,6 +128,10 @@
       </div>
     </div>
     <canvas id="chart" height="360"></canvas>
+    <div class="legend">
+      <span><i class="solid"></i>有采样</span>
+      <span><i class="dashed"></i>无采样（失败/关机），按前后余额直线连接</span>
+    </div>
     <div class="tooltip" id="tip"></div>
   </section>
 
@@ -320,7 +329,9 @@ function draw(){
   ctx.textAlign = "right"; ctx.textBaseline = "bottom";
   ctx.fillText("阈值 " + fmtMoney(STATE.threshold), pad.l + W - 2, thY - 3);
 
-  // 折线（在超过 2 个采样间隔的空档处断开）
+  // 采样本来就每小时一次，所以"没采到"不等于"曲线该断"。
+  // 正常区段画实线+面积；跨越空档（失败/关机/未唤醒）的那一段改成虚线直接连起来，
+  // 颜色与实线区分开，一眼能看出"这一段是推出来的，不是采到的"。
   const gapLimit = Math.max(95 * 60 * 1000, (STATE.interval_minutes || 60) * 2.5 * 60 * 1000);
   const segs = [];
   let cur = [pts[0]];
@@ -350,6 +361,27 @@ function draw(){
     ctx.moveTo(X(seg[0].t), Y(seg[0].b));
     for(const p of seg) ctx.lineTo(X(p.t), Y(p.b));
     ctx.stroke();
+  }
+
+  // 空档处的"接力线"：虚线、偏冷的蓝灰色，与青色实线明显区分；
+  // 这一段的面积不填，避免把"没有数据"画成"有数据"。
+  const bridgeColor = "rgba(122,160,200,.78)";
+  for(let i = 1; i < segs.length; i++){
+    const from = segs[i - 1][segs[i - 1].length - 1];
+    const to = segs[i][0];
+    if(to.t - from.t <= gapLimit) continue;
+    ctx.save();
+    // 空档区间铺一层极淡的冷色底，让"这一段没有数据"一眼可见
+    ctx.fillStyle = "rgba(122,160,200,.055)";
+    ctx.fillRect(X(from.t), pad.t, X(to.t) - X(from.t), H);
+    ctx.setLineDash([6, 5]);
+    ctx.strokeStyle = bridgeColor;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(X(from.t), Y(from.b));
+    ctx.lineTo(X(to.t), Y(to.b));
+    ctx.stroke();
+    ctx.restore();
   }
 
   // 采样点（点少时才画，避免糊成一片）

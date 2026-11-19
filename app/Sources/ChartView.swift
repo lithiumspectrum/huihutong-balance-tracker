@@ -142,6 +142,29 @@ final class ChartView: NSView {
             stroke.stroke()
         }
 
+        // ---- 空档接力：采样失败/关机造成的空档不画断点，用虚线把前后余额直接连起来 ----
+        let bridge = NSBezierPath()
+        var hasBridge = false
+        for index in 1..<segments.count {
+            guard let from = segments[index - 1].last, let to = segments[index].first else { continue }
+            // 空档区间铺一层极淡冷色底，让"这一段没有数据"一眼可见
+            let x0 = x(from.date.timeIntervalSince1970), x1 = x(to.date.timeIntervalSince1970)
+            if x1 > x0 {
+                NSColor(srgbRed: 0.46, green: 0.60, blue: 0.76, alpha: 0.06).setFill()
+                NSRect(x: x0, y: plot.minY, width: x1 - x0, height: plot.height).fill()
+            }
+            bridge.move(to: NSPoint(x: x0, y: y(from.value)))
+            bridge.line(to: NSPoint(x: x1, y: y(to.value)))
+            hasBridge = true
+        }
+        if hasBridge {
+            let pattern: [CGFloat] = [5, 4]
+            bridge.setLineDash(pattern, count: pattern.count, phase: 0)
+            NSColor(srgbRed: 0.46, green: 0.60, blue: 0.76, alpha: 0.85).setStroke()
+            bridge.lineWidth = 1.2
+            bridge.stroke()
+        }
+
         // ---- 阈值线 ----
         let thresholdY = y(threshold)
         let dash = NSBezierPath()
