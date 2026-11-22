@@ -12,6 +12,13 @@ struct BalanceSample {
     let value: Double
 }
 
+/// 每日曲线上的一个点：平时一天一个（结算后的余额），充值当天多一个（充值后的余额）。
+struct DailyPoint {
+    let date: Date
+    let value: Double
+    let isRecharge: Bool
+}
+
 struct ChangeItem {
     let date: Date
     let delta: Double
@@ -33,7 +40,11 @@ enum Paths {
 private struct ConfigFile: Decodable {
     struct Room: Decodable { let label: String }
     struct Alert: Decodable { let threshold_yuan: Double }
-    struct Sampling: Decodable { let interval_minutes: Int }
+    struct Sampling: Decodable {
+        let interval_minutes: Int?
+        let mode: String?
+        let daily_at: String?
+    }
     let room: Room
     let alert: Alert
     let sampling: Sampling?
@@ -47,7 +58,10 @@ final class BalanceStore {
     private(set) var label = "宿舍水电余额"
     private(set) var threshold: Double = 20
     private(set) var intervalMinutes = 60
+    private(set) var dailyMode = true
+    private(set) var dailyAt = "12:00"
     private(set) var samples: [BalanceSample] = []
+    private(set) var dailyPoints: [DailyPoint] = []
     private(set) var changes: [ChangeItem] = []
     private(set) var failures: [Date] = []
     private(set) var avgDaily = 0.0
@@ -142,6 +156,8 @@ final class BalanceStore {
             self.label = config.room.label
             self.threshold = config.alert.threshold_yuan
             self.intervalMinutes = config.sampling?.interval_minutes ?? 60
+            self.dailyMode = (config.sampling?.mode ?? "daily") == "daily"
+            self.dailyAt = config.sampling?.daily_at ?? "12:00"
         }
         self.samples = dbData.samples
         self.failures = dbData.failures
@@ -187,6 +203,45 @@ final class BalanceStore {
         used24h = usedDay
         daysLeft = avgDaily > 0 ? last.value / avgDaily : nil
         changes = Array(rows.suffix(6).reversed())
+        dailyPoints = Self.buildDailyPoints(samples: samples, dailyAt: dailyAt)
+    }
+
+    /// 与 tracker.py 的 daily_points 保持同一口径：
+    /// 每天取最接近 dailyAt 的那条样本；余额上升的那条样本额外记为"充值点"。
+    static func buildDailyPoints(samples: [BalanceSample], dailyAt: String) -> [DailyPoint] {
+        guard !samples.isEmpty else { return [] }
+        let calendar = Calendar.current
+        let parts = dailyAt.split(separator: ":").compactMap { Int($0) }
+        let hour = parts.count > 0 ? parts[0] : 12
+        let minute = parts.count > 1 ? parts[1] : 0
+
+        var buckets: [Date: [(Date, Double)]] = [:]
+        for sample in samples {
+            let day = calendar.startOfDay(for: sample.date)
+            buckets[day, default: []].append((sample.date, sample.value))
+        }
+
+        var points: [DailyPoint] = []
+        for (day, items) in buckets {
+            guard let target = calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day) else { continue }
+            let rep = items.min { abs($0.0.timeIntervalSince(target)) < abs($1.0.timeIntervalSince(target)) }!
+            points.append(DailyPoint(date: rep.0, value: rep.1, isRecharge: false))
+        }
+        if samples.count > 1 {
+            for index in 1..<samples.count where samples[index].value - samples[index - 1].value > 0.005 {
+                points.append(DailyPoint(date: samples[index].date, value: samples[index].value, isRecharge: true))
+            }
+        }
+        points.sort { $0.date < $1.date }
+        var merged: [DailyPoint] = []
+        for point in points {
+            if let last = merged.last, last.date == point.date {
+                if point.isRecharge { merged[merged.count - 1] = point }
+                continue
+            }
+            merged.append(point)
+        }
+        return merged
     }
 
     // ---------------- 动作 ----------------

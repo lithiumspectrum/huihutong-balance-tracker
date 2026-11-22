@@ -55,9 +55,11 @@ DEFAULT_CONFIG = {
     "room": {"label": "未命名房间", "apartment_id": 16, "room_id": ""},
     "api": {"base": "https://api.215123.cn", "timeout_seconds": 20},
     "sampling": {
+        # mode = "daily"：每天只在 daily_at 采一次（约 24 小时一个点，够看趋势）
+        # mode = "window"：在 window 时段密集采样（保留给需要研究扣费细节时手动跑 watch）
+        "mode": "daily",
+        "daily_at": "12:00",
         "interval_minutes": 60,
-        # 计费只在每天 8:00–9:00 结算，这一小时密集采样；其余时间不请求，
-        # 充值后手动点 App 的"立即采样"补一笔即可。
         "window": {"start": "08:00", "end": "09:00", "interval_seconds": 30},
     },
     "alert": {
@@ -523,7 +525,66 @@ def consecutive_failures(conn) -> int:
 # --------------------------------------------------------------------------- #
 # 统计
 # --------------------------------------------------------------------------- #
-def compute_stats(conn, threshold: float) -> dict:
+def sampling_mode(cfg: dict) -> str:
+    return str((cfg.get("sampling") or {}).get("mode") or "daily")
+
+
+def daily_points(conn, cfg: dict) -> list:
+    """把采样序列压成"每天一个点 + 充值点"，供每日曲线使用。
+
+    规则（用户口述）：
+      - 每天一个点，取该日最接近 daily_at（默认 12:00）的那条样本，
+        它代表"当天结算之后的余额"；
+      - 如果当天充过钱，再加一个点，位置就是充值后的第一条样本（通常来自
+        App 里的"立即采样"），这样曲线会出现一个向上的台阶。
+    这样一张图最多 2 点/天：平时一天一个点，充值日两个点。
+    """
+    daily_at = str((cfg.get("sampling") or {}).get("daily_at") or "12:00")
+    hour, minute = _parse_hhmm(daily_at)
+    rows = conn.execute("SELECT ts, balance FROM samples WHERE ok=1 ORDER BY ts").fetchall()
+    rows = [(int(r[0]), float(r[1])) for r in rows]
+    if not rows:
+        return []
+
+    by_day = {}
+    for ts, balance in rows:
+        day = datetime.fromtimestamp(ts, TZ_LOCAL).date()
+        by_day.setdefault(day, []).append((ts, balance))
+
+    points = []
+    for day, items in sorted(by_day.items()):
+        target = datetime(day.year, day.month, day.day, hour, minute, tzinfo=TZ_LOCAL)
+        rep = min(items, key=lambda it: abs(datetime.fromtimestamp(it[0], TZ_LOCAL) - target))
+        points.append([rep[0], rep[1], "day"])
+
+    # 充值点：相邻样本余额上升（含手动补采的那一笔）
+    for i in range(1, len(rows)):
+        if rows[i][1] - rows[i - 1][1] > 0.005:
+            points.append([rows[i][0], rows[i][1], "recharge"])
+
+    points.sort(key=lambda p: p[0])
+    merged = []
+    for point in points:
+        if merged and point[0] == merged[-1][0]:
+            # 同一时刻既是当日代表点又是充值点：留充值点（信息更多）
+            if point[2] == "recharge":
+                merged[-1] = point
+            continue
+        merged.append(point)
+    return merged
+
+
+def expected_seconds_for(cfg: dict) -> float:
+    """按当前采样模式推算"正常情况下两条样本之间应隔多久"，用于覆盖率分母。"""
+    if sampling_mode(cfg) == "daily":
+        return 86400.0
+    win = (cfg.get("sampling") or {}).get("window") or {}
+    if win.get("interval_seconds"):
+        return float(win["interval_seconds"])
+    return float((cfg.get("sampling") or {}).get("interval_minutes") or 60) * 60.0
+
+
+def compute_stats(conn, threshold: float, expected_seconds: float = 3600.0) -> dict:
     ok_rows = conn.execute(
         "SELECT ts, balance FROM samples WHERE ok=1 ORDER BY ts"
     ).fetchall()
@@ -575,8 +636,8 @@ def compute_stats(conn, threshold: float) -> dict:
 
     coverage = None
     if len(samples) >= 2:
-        span_hours = (samples[-1][0] - samples[0][0]) / 3600.0
-        expected = span_hours + 1
+        span_seconds = samples[-1][0] - samples[0][0]
+        expected = span_seconds / max(1.0, expected_seconds) + 1
         coverage = min(100.0, 100.0 * len(samples) / expected) if expected else None
 
     return {
@@ -683,7 +744,7 @@ def check_alerts(conn, cfg: dict, balance, ok: bool, error: str) -> list:
         latest_ts = conn.execute(
             "SELECT ts FROM samples WHERE ok=1 ORDER BY ts DESC LIMIT 1").fetchone()[0]
         prev_balance = prev_ok_balance(conn, latest_ts)
-        stats = compute_stats(conn, threshold)
+        stats = compute_stats(conn, threshold, expected_seconds_for(cfg))
         avg_daily = stats["stats"]["avg_daily_7d"]
         days_left = stats["stats"]["days_left"]
 
@@ -742,11 +803,14 @@ def check_alerts(conn, cfg: dict, balance, ok: bool, error: str) -> list:
 # --------------------------------------------------------------------------- #
 def render_dashboard(conn, cfg: dict) -> str:
     threshold = float(cfg["alert"]["threshold_yuan"])
-    data = compute_stats(conn, threshold)
+    data = compute_stats(conn, threshold, expected_seconds_for(cfg))
     payload = {
         "room": cfg["room"]["label"],
         "generated_at": now_local().strftime("%Y-%m-%d %H:%M"),
         "threshold": threshold,
+        "mode": sampling_mode(cfg),
+        "daily_at": str((cfg.get("sampling") or {}).get("daily_at") or "12:00"),
+        "daily_points": daily_points(conn, cfg),
         "interval_minutes": int(cfg["sampling"]["interval_minutes"]),
         "default_window": cfg["dashboard"].get("default_window", "30d"),
         "latest": data["latest"],
@@ -1004,12 +1068,15 @@ def cmd_status(args) -> int:
     cfg, sec = load_config(), load_secrets()
     conn = db_connect(cfg)
     threshold = float(cfg["alert"]["threshold_yuan"])
-    data = compute_stats(conn, threshold)
+    data = compute_stats(conn, threshold, expected_seconds_for(cfg))
     latest = data["latest"]
     print("房间    : %s" % cfg["room"]["label"])
     print("阈值    : ¥%.2f" % threshold)
     win = (cfg.get("sampling") or {}).get("window") or {}
-    if win.get("start") and win.get("end"):
+    if sampling_mode(cfg) == "daily":
+        print("采样策略: 每天 %s 采一次（每日曲线按天取点，充值后手动补采）"
+              % str((cfg.get("sampling") or {}).get("daily_at") or "12:00"))
+    elif win.get("start") and win.get("end"):
         print("采样策略: 每天 %s–%s 每 %d 秒密集采样，其余时间手动补采"
               % (win["start"], win["end"], int(win.get("interval_seconds") or 30)))
     else:

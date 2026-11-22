@@ -2,12 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   launchd 用户级定时任务模板（由 scripts/install_launchd.sh 填充占位符后安装）。
-  每天 07:58 触发一次 `watch`：先等到 08:00，然后在 08:00–09:00 这个结算窗口内
-  每 30 秒采一次（约 120 次），采完刷新曲线并退出。
-  不再全天每小时轮询：实测扣费只发生在 8–9 点结算阶段，其余时段余额不变，
-  全天请求既没有信息量，又增加被上游限流的机会。充值后手动点 App 的"立即采样"即可。
-  若 07:58 时机器在睡眠，launchd 会在唤醒后补跑；watch 发现自己已错过整个窗口时
-  只补一次采样，代表当天余额。
+  每天 12:00 采一次余额：扣费集中在上午（8–11 点为主，偶尔更晚），
+  中午取到的值就是"当天结算之后"的余额，一天一个点足够看趋势。
+  充值后手动点菜单栏 App 的"立即采样"补一笔，曲线上会出现向上的台阶。
+  需要研究扣费细节时，再手动跑 `tracker.py watch` 做窗口密集采样。
 -->
 <plist version="1.0">
 <dict>
@@ -18,7 +16,7 @@
     <array>
         <string>__PYTHON__</string>
         <string>__APP_DIR__/tracker.py</string>
-        <string>watch</string>
+        <string>fetch</string>
         <string>--quiet</string>
     </array>
 
@@ -28,9 +26,9 @@
     <key>StartCalendarInterval</key>
     <dict>
         <key>Hour</key>
-        <integer>7</integer>
+        <integer>12</integer>
         <key>Minute</key>
-        <integer>58</integer>
+        <integer>0</integer>
     </dict>
 
     <key>RunAtLoad</key>

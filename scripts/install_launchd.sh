@@ -1,6 +1,6 @@
 #!/bin/bash
 # ---------------------------------------------------------------------------
-# 安装每日结算窗口采样任务（用户级 LaunchAgent）：08:00–09:00 每 30 秒一次
+# 安装每日采样任务（用户级 LaunchAgent）：每天 12:00 采一次
 #
 # 术语：
 #   launchd      = launch daemon（macOS 的系统级/用户级任务调度守护进程）
@@ -61,9 +61,8 @@ launchctl kickstart -k "gui/$UID_NUM/$LABEL"
 
 echo "已安装：$PLIST_PATH"
 echo "解释器：$PYTHON"
-echo "触发规则：每天 07:58 触发（StartCalendarInterval Hour=7 Minute=58），"
-echo "          脚本先等到 08:00，然后在 08:00–09:00 结算窗口内每 30 秒采一次，采完刷新曲线退出；"
-echo "          全天不再轮询。充值后请在菜单栏 App 里点\"立即采样\"补一笔。"
+echo "触发规则：每天 12:00 触发一次（StartCalendarInterval Hour=12 Minute=0），跑 fetch --quiet；"
+echo "          中午的值代表当天结算后的余额，曲线按天取点（充值后手动点 App 的\"立即采样\"加一个台阶点）。"
 echo
 echo "查看状态： launchctl print gui/$UID_NUM/$LABEL | head -30"
 echo "手动触发： launchctl kickstart -k gui/$UID_NUM/$LABEL"

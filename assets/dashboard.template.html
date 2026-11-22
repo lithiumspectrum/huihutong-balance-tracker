@@ -112,7 +112,7 @@
 
   <section class="cards">
     <div class="card"><div class="k">近 7 天日均消耗</div><div class="v" id="s1">—</div><div class="n">按余额下降累计估算</div></div>
-    <div class="card"><div class="k">近 24 小时消耗</div><div class="v" id="s2">—</div><div class="n">不含充值时段</div></div>
+    <div class="card"><div class="k" id="s2k">近 24 小时消耗</div><div class="v" id="s2">—</div><div class="n">不含充值时段</div></div>
     <div class="card"><div class="k">预计可用</div><div class="v" id="s3">—</div><div class="n" id="s3n">按近 7 日均耗推算</div></div>
     <div class="card"><div class="k">有效采样</div><div class="v" id="s4">—</div><div class="n" id="s4n">起始时间</div></div>
   </section>
@@ -124,11 +124,12 @@
         <button class="tab" data-w="24h">24 小时</button>
         <button class="tab" data-w="7d">7 天</button>
         <button class="tab" data-w="30d">30 天</button>
+        <button class="tab" data-w="90d">90 天</button>
         <button class="tab" data-w="all">全部</button>
       </div>
     </div>
     <canvas id="chart" height="360"></canvas>
-    <div class="legend">
+    <div class="legend" id="legend">
       <span><i class="solid"></i>有采样</span>
       <span><i class="dashed"></i>无采样（失败/关机），按前后余额直线连接</span>
     </div>
@@ -149,8 +150,13 @@
 
 <script>
 const STATE = __STATE_JSON__;
-const WINDOWS = {"24h": 24*3600*1000, "7d": 7*24*3600*1000, "30d": 30*24*3600*1000, "all": Infinity};
+const DAILY = STATE.mode === "daily";
+const WINDOWS = DAILY
+  ? {"30d": 30*864e5, "90d": 90*864e5, "all": Infinity}
+  : {"24h": 24*3600*1000, "7d": 7*24*3600*1000, "30d": 30*24*3600*1000,
+     "90d": 90*24*3600*1000, "all": Infinity};
 let win = WINDOWS[STATE.default_window] ? STATE.default_window : "30d";
+if(DAILY) win = "30d";
 
 const el = (id) => document.getElementById(id);
 const fmt = (n, d=2) => (n === null || n === undefined) ? "—" : Number(n).toFixed(d);
@@ -230,7 +236,62 @@ let geom = null;
 
 function visiblePoints(){
   const cutoff = win === "all" ? -Infinity : Date.now() - WINDOWS[win];
+  if(DAILY){
+    // 每天一个点（取当天最接近 12:00 的样本），充值当天多一个充值点
+    return (STATE.daily_points || [])
+      .map(p => ({t: p[0] * 1000, b: p[1], kind: p[2]}))
+      .filter(p => p.t >= cutoff);
+  }
   return STATE.samples.map(p => ({t: p[0] * 1000, b: p[1]})).filter(p => p.t >= cutoff);
+}
+
+// 每日曲线：一天一个点，直接连成折线；充值点用琥珀色单独标出来。
+// 没有面积填充——点这么稀，铺面积只会让人误以为"这一天的余额是连续变化的"。
+function drawDaily(pts){
+  const {X, Y, pad, W, H} = geom;
+  const gapLimit = 36 * 3600 * 1000;      // 缺一天以上才断开
+  const segs = [];
+  let cur = [pts[0]];
+  for(let i = 1; i < pts.length; i++){
+    if(pts[i].t - pts[i-1].t > gapLimit){ segs.push(cur); cur = [pts[i]]; }
+    else cur.push(pts[i]);
+  }
+  segs.push(cur);
+
+  for(const seg of segs){
+    if(seg.length < 2) continue;
+    ctx.strokeStyle = "#2dd4bf";
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(X(seg[0].t), Y(seg[0].b));
+    for(const p of seg) ctx.lineTo(X(p.t), Y(p.b));
+    ctx.stroke();
+  }
+  ctx.save();
+  ctx.setLineDash([6, 5]);
+  ctx.strokeStyle = "rgba(122,160,200,.78)";
+  ctx.lineWidth = 1.4;
+  for(let i = 1; i < segs.length; i++){
+    const from = segs[i-1][segs[i-1].length-1], to = segs[i][0];
+    ctx.beginPath();
+    ctx.moveTo(X(from.t), Y(from.b));
+    ctx.lineTo(X(to.t), Y(to.b));
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  for(const p of pts){
+    const x = X(p.t), y = Y(p.b);
+    if(p.kind === "recharge"){
+      ctx.beginPath(); ctx.arc(x, y, 4.6, 0, Math.PI * 2);
+      ctx.fillStyle = "#f5a623"; ctx.fill();
+      ctx.strokeStyle = "rgba(14,17,22,.9)"; ctx.lineWidth = 1.4; ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.arc(x, y, 2.8, 0, Math.PI * 2);
+      ctx.fillStyle = p.b < STATE.threshold ? "rgba(239,83,80,.9)" : "rgba(45,212,191,.85)";
+      ctx.fill();
+    }
+  }
 }
 
 function niceTicks(min, max, count){
@@ -312,9 +373,11 @@ function draw(){
   for(let i = 0; i <= xt; i++){
     const t = t0 + (t1 - t0) * i / xt;
     const d = new Date(t);
-    const label = (win === "24h")
-      ? String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0")
-      : (d.getMonth() + 1) + "/" + d.getDate() + " " + String(d.getHours()).padStart(2, "0") + ":00";
+    const label = DAILY
+      ? (d.getMonth() + 1) + "/" + d.getDate()
+      : ((win === "24h")
+         ? String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0")
+         : (d.getMonth() + 1) + "/" + d.getDate() + " " + String(d.getHours()).padStart(2, "0") + ":00");
     ctx.fillText(label, Math.min(Math.max(X(t), pad.l + 12), pad.l + W - 12), pad.t + H + 10);
   }
 
@@ -328,6 +391,8 @@ function draw(){
   ctx.fillStyle = "rgba(245,166,35,.85)";
   ctx.textAlign = "right"; ctx.textBaseline = "bottom";
   ctx.fillText("阈值 " + fmtMoney(STATE.threshold), pad.l + W - 2, thY - 3);
+
+  if(DAILY){ drawDaily(pts); return; }
 
   // 采样本来就每小时一次，所以"没采到"不等于"曲线该断"。
   // 正常区段画实线+面积；跨越空档（失败/关机/未唤醒）的那一段改成虚线直接连起来，
@@ -442,7 +507,8 @@ canvas.addEventListener("mousemove", (ev) => {
   const stamp = d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") + "-" +
                 String(d.getDate()).padStart(2,"0") + " " + String(d.getHours()).padStart(2,"0") + ":" +
                 String(d.getMinutes()).padStart(2,"0");
-  tip.innerHTML = '<span class="t">' + fmtMoney(best.b) + '</span><br>' + stamp;
+  tip.innerHTML = '<span class="t">' + fmtMoney(best.b) + '</span><br>' + stamp +
+                  (best.kind === "recharge" ? '<br><span style="color:#f5a623">充值后</span>' : "");
   tip.style.opacity = 1;
   const box = canvas.parentElement.getBoundingClientRect();
   let left = ev.clientX - box.left + 14;
@@ -464,6 +530,15 @@ document.querySelectorAll(".tab").forEach(btn => {
 });
 let rt = null;
 window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(draw, 120); });
+
+if(DAILY){
+  document.querySelectorAll('.tab[data-w="24h"], .tab[data-w="7d"]').forEach(b => { b.style.display = "none"; });
+  el("s2k").textContent = "最近一次结算消耗";
+  el("legend").innerHTML =
+    '<span><i class="solid"></i>每日余额（结算后）</span>' +
+    '<span><i style="width:11px;height:11px;border-radius:6px;background:#f5a623;border-top:0;margin-right:6px;"></i>充值后余额</span>' +
+    '<span><i class="dashed"></i>缺采样，按前后余额直线连接</span>';
+}
 
 renderHeader();
 draw();

@@ -3,6 +3,11 @@ import AppKit
 // ---------------------------------------------------------------------------
 // 曲线视图：纯 Core Graphics 绘制，不依赖 SwiftUI / Charts。
 // isFlipped = true，坐标原点在左上，排版按"从上往下"思考更直观。
+//
+// 两种显示模式：
+//   dailyMode = true   每天一个点（结算后的余额）+ 充值点，直接连成折线；
+//   dailyMode = false  时间序列（密集采样时用），带面积、空档虚线与失败标记。
+// 两条代码路径共用同一套坐标/网格/阈值线，只有"怎么连线"不同。
 // ---------------------------------------------------------------------------
 
 enum Theme {
@@ -21,6 +26,12 @@ final class ChartView: NSView {
     var samples: [BalanceSample] = [] {
         didSet { needsDisplay = true }
     }
+    var dailyPoints: [DailyPoint] = [] {
+        didSet { needsDisplay = true }
+    }
+    var dailyMode = false {
+        didSet { needsDisplay = true }
+    }
     var threshold: Double = 20 {
         didSet { needsDisplay = true }
     }
@@ -28,12 +39,23 @@ final class ChartView: NSView {
 
     override var isFlipped: Bool { true }
 
+    /// 统一后的绘制点：时间戳 + 余额 + 是否充值点
+    private struct Pt {
+        let t: TimeInterval
+        let v: Double
+        let recharge: Bool
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         Theme.panel.setFill()
         bounds.fill()
 
-        guard samples.count >= 2 else {
-            let text = samples.isEmpty ? "暂无采样数据" : "数据点不足，等待累计"
+        let pts: [Pt] = dailyMode
+            ? dailyPoints.map { Pt(t: $0.date.timeIntervalSince1970, v: $0.value, recharge: $0.isRecharge) }
+            : samples.map { Pt(t: $0.date.timeIntervalSince1970, v: $0.value, recharge: false) }
+
+        guard pts.count >= 2 else {
+            let text = pts.isEmpty ? "暂无采样数据" : "数据点不足，等待累计"
             drawCentered(text, in: bounds)
             return
         }
@@ -44,10 +66,10 @@ final class ChartView: NSView {
                           width: max(1, bounds.width - insetLeft - insetRight),
                           height: max(1, bounds.height - insetTop - insetBottom))
 
-        let t0 = samples.first!.date.timeIntervalSince1970
-        let tLast = samples.last!.date.timeIntervalSince1970
-        let t1 = tLast + max(600, (tLast - t0) * 0.06)
-        let values = samples.map(\.value) + [threshold]
+        let t0 = pts.first!.t
+        let tLast = pts.last!.t
+        let t1 = tLast + max(dailyMode ? 3600 : 600, (tLast - t0) * 0.06)
+        let values = pts.map(\.v) + [threshold]
         let lo = values.min() ?? 0
         let hi = values.max() ?? 1
         let pad = max(0.5, (hi - lo) * 0.12)
@@ -95,7 +117,7 @@ final class ChartView: NSView {
         // ---- 横轴时间 ----
         let dateFormatter = DateFormatter()
         dateFormatter.locale = Locale(identifier: "zh_CN")
-        dateFormatter.dateFormat = "MM-dd HH:mm"
+        dateFormatter.dateFormat = dailyMode ? "MM-dd" : "MM-dd HH:mm"
         for index in 0...3 {
             let t = t0 + (t1 - t0) * Double(index) / 3.0
             let label = dateFormatter.string(from: Date(timeIntervalSince1970: t))
@@ -105,67 +127,7 @@ final class ChartView: NSView {
             (label as NSString).draw(at: NSPoint(x: xPos, y: plot.maxY + 6), withAttributes: tickAttrs)
         }
 
-        // ---- 面积填充 ----
-        let gapLimit = TimeInterval(max(95 * 60, intervalMinutes * 60 * 5 / 2))
-        var segments: [[BalanceSample]] = []
-        var current: [BalanceSample] = [samples[0]]
-        for index in 1..<samples.count {
-            let gap = samples[index].date.timeIntervalSince1970 - samples[index - 1].date.timeIntervalSince1970
-            if gap > gapLimit {
-                segments.append(current)
-                current = [samples[index]]
-            } else {
-                current.append(samples[index])
-            }
-        }
-        segments.append(current)
-
-        for segment in segments where segment.count > 1 {
-            let area = NSBezierPath()
-            area.move(to: NSPoint(x: x(segment[0].date.timeIntervalSince1970), y: y(segment[0].value)))
-            for point in segment.dropFirst() {
-                area.line(to: NSPoint(x: x(point.date.timeIntervalSince1970), y: y(point.value)))
-            }
-            area.line(to: NSPoint(x: x(segment.last!.date.timeIntervalSince1970), y: plot.maxY))
-            area.line(to: NSPoint(x: x(segment[0].date.timeIntervalSince1970), y: plot.maxY))
-            area.close()
-            Theme.accent.withAlphaComponent(0.10).setFill()
-            area.fill()
-
-            let stroke = NSBezierPath()
-            stroke.move(to: NSPoint(x: x(segment[0].date.timeIntervalSince1970), y: y(segment[0].value)))
-            for point in segment.dropFirst() {
-                stroke.line(to: NSPoint(x: x(point.date.timeIntervalSince1970), y: y(point.value)))
-            }
-            Theme.accent.setStroke()
-            stroke.lineWidth = 1.6
-            stroke.stroke()
-        }
-
-        // ---- 空档接力：采样失败/关机造成的空档不画断点，用虚线把前后余额直接连起来 ----
-        let bridge = NSBezierPath()
-        var hasBridge = false
-        for index in 1..<segments.count {
-            guard let from = segments[index - 1].last, let to = segments[index].first else { continue }
-            // 空档区间铺一层极淡冷色底，让"这一段没有数据"一眼可见
-            let x0 = x(from.date.timeIntervalSince1970), x1 = x(to.date.timeIntervalSince1970)
-            if x1 > x0 {
-                NSColor(srgbRed: 0.46, green: 0.60, blue: 0.76, alpha: 0.06).setFill()
-                NSRect(x: x0, y: plot.minY, width: x1 - x0, height: plot.height).fill()
-            }
-            bridge.move(to: NSPoint(x: x0, y: y(from.value)))
-            bridge.line(to: NSPoint(x: x1, y: y(to.value)))
-            hasBridge = true
-        }
-        if hasBridge {
-            let pattern: [CGFloat] = [5, 4]
-            bridge.setLineDash(pattern, count: pattern.count, phase: 0)
-            NSColor(srgbRed: 0.46, green: 0.60, blue: 0.76, alpha: 0.85).setStroke()
-            bridge.lineWidth = 1.2
-            bridge.stroke()
-        }
-
-        // ---- 阈值线 ----
+        // ---- 阈值线（两种模式共用） ----
         let thresholdY = y(threshold)
         let dash = NSBezierPath()
         dash.move(to: NSPoint(x: plot.minX, y: thresholdY))
@@ -185,11 +147,153 @@ final class ChartView: NSView {
             withAttributes: [.font: NSFont.systemFont(ofSize: 9), .foregroundColor: Theme.warn]
         )
 
-        // ---- 最新点 ----
-        if let last = samples.last {
-            let center = NSPoint(x: x(last.date.timeIntervalSince1970), y: y(last.value))
-            let dot = NSBezierPath(ovalIn: NSRect(x: center.x - 3.4, y: center.y - 3.4, width: 6.8, height: 6.8))
-            (last.value < threshold ? Theme.bad : Theme.accent).setFill()
+        if dailyMode {
+            drawDaily(pts, x: x, y: y, plot: plot)
+        } else {
+            drawDense(pts, x: x, y: y, plot: plot)
+        }
+    }
+
+    // MARK: - 每日曲线：一天一个点，只连线，不铺面积
+
+    private func drawDaily(_ pts: [Pt], x: (TimeInterval) -> CGFloat, y: (Double) -> CGFloat, plot: NSRect) {
+        let gapLimit: TimeInterval = 36 * 3600       // 缺一天以上才断开
+        var segments: [[Pt]] = []
+        var current: [Pt] = [pts[0]]
+        for index in 1..<pts.count {
+            if pts[index].t - pts[index - 1].t > gapLimit {
+                segments.append(current)
+                current = [pts[index]]
+            } else {
+                current.append(pts[index])
+            }
+        }
+        segments.append(current)
+
+        // 实线：相邻两天直接连起来
+        for segment in segments where segment.count > 1 {
+            let stroke = NSBezierPath()
+            stroke.move(to: NSPoint(x: x(segment[0].t), y: y(segment[0].v)))
+            for point in segment.dropFirst() {
+                stroke.line(to: NSPoint(x: x(point.t), y: y(point.v)))
+            }
+            Theme.accent.setStroke()
+            stroke.lineWidth = 1.6
+            stroke.stroke()
+        }
+
+        // 缺采样的日子：冷色虚线接力，不假装有数据
+        let bridge = NSBezierPath()
+        var hasBridge = false
+        for index in 1..<segments.count {
+            guard let from = segments[index - 1].last, let to = segments[index].first else { continue }
+            bridge.move(to: NSPoint(x: x(from.t), y: y(from.v)))
+            bridge.line(to: NSPoint(x: x(to.t), y: y(to.v)))
+            hasBridge = true
+        }
+        if hasBridge {
+            let pattern: [CGFloat] = [5, 4]
+            bridge.setLineDash(pattern, count: pattern.count, phase: 0)
+            NSColor(srgbRed: 0.46, green: 0.60, blue: 0.76, alpha: 0.85).setStroke()
+            bridge.lineWidth = 1.2
+            bridge.stroke()
+        }
+
+        // 点：结算点小圆，充值点琥珀色大一号（充值当天会有向上的台阶）
+        for point in pts {
+            let center = NSPoint(x: x(point.t), y: y(point.v))
+            if point.recharge {
+                let dot = NSBezierPath(ovalIn: NSRect(x: center.x - 4.2, y: center.y - 4.2,
+                                                      width: 8.4, height: 8.4))
+                Theme.warn.setFill()
+                dot.fill()
+                Theme.bg.withAlphaComponent(0.85).setStroke()
+                dot.lineWidth = 1.2
+                dot.stroke()
+            } else {
+                let dot = NSBezierPath(ovalIn: NSRect(x: center.x - 2.6, y: center.y - 2.6,
+                                                      width: 5.2, height: 5.2))
+                (point.v < threshold ? Theme.bad : Theme.accent).withAlphaComponent(0.85).setFill()
+                dot.fill()
+            }
+        }
+
+        // 最新点强调
+        if let last = pts.last {
+            let center = NSPoint(x: x(last.t), y: y(last.v))
+            let dot = NSBezierPath(ovalIn: NSRect(x: center.x - 3.6, y: center.y - 3.6,
+                                                  width: 7.2, height: 7.2))
+            (last.v < threshold ? Theme.bad : Theme.accent).setFill()
+            dot.fill()
+        }
+    }
+
+    // MARK: - 时间序列：面积 + 空档虚线（密集采样时用）
+
+    private func drawDense(_ pts: [Pt], x: (TimeInterval) -> CGFloat, y: (Double) -> CGFloat, plot: NSRect) {
+        let gapLimit = TimeInterval(max(95 * 60, intervalMinutes * 60 * 5 / 2))
+        var segments: [[Pt]] = []
+        var current: [Pt] = [pts[0]]
+        for index in 1..<pts.count {
+            if pts[index].t - pts[index - 1].t > gapLimit {
+                segments.append(current)
+                current = [pts[index]]
+            } else {
+                current.append(pts[index])
+            }
+        }
+        segments.append(current)
+
+        for segment in segments where segment.count > 1 {
+            let area = NSBezierPath()
+            area.move(to: NSPoint(x: x(segment[0].t), y: y(segment[0].v)))
+            for point in segment.dropFirst() {
+                area.line(to: NSPoint(x: x(point.t), y: y(point.v)))
+            }
+            area.line(to: NSPoint(x: x(segment.last!.t), y: plot.maxY))
+            area.line(to: NSPoint(x: x(segment[0].t), y: plot.maxY))
+            area.close()
+            Theme.accent.withAlphaComponent(0.10).setFill()
+            area.fill()
+
+            let stroke = NSBezierPath()
+            stroke.move(to: NSPoint(x: x(segment[0].t), y: y(segment[0].v)))
+            for point in segment.dropFirst() {
+                stroke.line(to: NSPoint(x: x(point.t), y: y(point.v)))
+            }
+            Theme.accent.setStroke()
+            stroke.lineWidth = 1.6
+            stroke.stroke()
+        }
+
+        // 空档接力：失败/关机造成的空档不画断点，用虚线把前后余额直接连起来
+        let bridge = NSBezierPath()
+        var hasBridge = false
+        for index in 1..<segments.count {
+            guard let from = segments[index - 1].last, let to = segments[index].first else { continue }
+            let x0 = x(from.t), x1 = x(to.t)
+            if x1 > x0 {
+                NSColor(srgbRed: 0.46, green: 0.60, blue: 0.76, alpha: 0.06).setFill()
+                NSRect(x: x0, y: plot.minY, width: x1 - x0, height: plot.height).fill()
+            }
+            bridge.move(to: NSPoint(x: x0, y: y(from.v)))
+            bridge.line(to: NSPoint(x: x1, y: y(to.v)))
+            hasBridge = true
+        }
+        if hasBridge {
+            let pattern: [CGFloat] = [5, 4]
+            bridge.setLineDash(pattern, count: pattern.count, phase: 0)
+            NSColor(srgbRed: 0.46, green: 0.60, blue: 0.76, alpha: 0.85).setStroke()
+            bridge.lineWidth = 1.2
+            bridge.stroke()
+        }
+
+        // 最新点
+        if let last = pts.last {
+            let center = NSPoint(x: x(last.t), y: y(last.v))
+            let dot = NSBezierPath(ovalIn: NSRect(x: center.x - 3.4, y: center.y - 3.4,
+                                                  width: 6.8, height: 6.8))
+            (last.v < threshold ? Theme.bad : Theme.accent).setFill()
             dot.fill()
         }
     }

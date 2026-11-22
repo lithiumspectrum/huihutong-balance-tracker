@@ -71,8 +71,8 @@ final class PillView: FlippedView {
 /// 自绘的时间范围选择器（不用 NSSegmentedControl，避免系统蓝主题冲突）
 final class WindowSelector: FlippedView {
     var onChange: ((Int) -> Void)?
-    private(set) var selected = 2
-    private let titles = ["24 小时", "7 天", "30 天", "全部"]
+    private(set) var selected = 0
+    private let titles = ["30 天", "90 天", "全部"]
     private var chips: [NSView] = []
     private var labels: [NSTextField] = []
 
@@ -138,7 +138,7 @@ final class BalanceViewController: NSViewController {
     private let height: CGFloat = 622
 
     private let roomLabel = makeLabel("宿舍水电余额", size: 13, weight: .semibold)
-    private let subtitleLabel = makeLabel("每小时自动采样 · 上游数据每 2 小时同步", size: 10, color: Theme.dim)
+    private let subtitleLabel = makeLabel("每天 12:00 采样 · 充值后手动补采", size: 10, color: Theme.dim)
     private let currencyLabel = makeLabel("¥", size: 17, weight: .medium, color: Theme.dim)
     private let balanceLabel = makeLabel("—", size: 34, weight: .semibold)
     private let pill = PillView()
@@ -218,7 +218,7 @@ final class BalanceViewController: NSViewController {
         // ---- 三宫格 ----
         let gap: CGFloat = 8
         let cardWidth = (contentWidth - gap * 2) / 3
-        let titles = ["日均消耗", "近 24 小时", "预计可用"]
+        let titles = ["日均消耗", "最近一次结算", "预计可用"]
         for index in 0..<3 {
             let frame = NSRect(x: margin + (cardWidth + gap) * CGFloat(index), y: 142,
                                width: cardWidth, height: 54)
@@ -241,7 +241,7 @@ final class BalanceViewController: NSViewController {
         selector.frame = NSRect(x: chartCard.bounds.width - 12 - 196, y: 8, width: 196, height: 22)
         selector.onChange = { [weak self] _ in
             guard let self else { return }
-            self.chart.samples = self.visibleSamples()
+            self.applyChartData()
         }
         chartCard.addSubview(selector)
 
@@ -337,7 +337,7 @@ final class BalanceViewController: NSViewController {
 
         chart.threshold = store.threshold
         chart.intervalMinutes = store.intervalMinutes
-        chart.samples = visibleSamples()
+        applyChartData()
 
         changesEmpty.isHidden = !store.changes.isEmpty
         for (index, date) in changeDates.enumerated() {
@@ -359,18 +359,38 @@ final class BalanceViewController: NSViewController {
 
         footerLabel.stringValue = "更新于 " + Self.stamp(store.lastUpdate)
             + " · 阈值 ¥" + String(format: "%.0f", store.threshold)
-            + " · \(store.samples.count) 个采样点"
+            + " · \(store.dailyMode ? store.dailyPoints.count : store.samples.count) 个数据点"
+    }
+
+    /// 按当前范围把数据喂给曲线：每日模式喂 dailyPoints，其余模式喂原始样本
+    private func applyChartData() {
+        chart.dailyMode = store.dailyMode
+        if store.dailyMode {
+            chart.dailyPoints = visibleDailyPoints()
+            chart.samples = []
+        } else {
+            chart.samples = visibleSamples()
+            chart.dailyPoints = []
+        }
+    }
+
+    private func secondsForSelection() -> TimeInterval? {
+        switch selector.selected {
+        case 0: return 30 * 86400
+        case 1: return 90 * 86400
+        default: return nil          // 全部
+        }
+    }
+
+    private func visibleDailyPoints() -> [DailyPoint] {
+        guard let last = store.dailyPoints.last?.date else { return [] }
+        guard let seconds = secondsForSelection() else { return store.dailyPoints }
+        return store.dailyPoints.filter { $0.date >= last.addingTimeInterval(-seconds) }
     }
 
     private func visibleSamples() -> [BalanceSample] {
         guard let last = store.samples.last?.date else { return [] }
-        let seconds: TimeInterval
-        switch selector.selected {
-        case 0: seconds = 86400
-        case 1: seconds = 7 * 86400
-        case 2: seconds = 30 * 86400
-        default: return store.samples
-        }
+        guard let seconds = secondsForSelection() else { return store.samples }
         return store.samples.filter { $0.date >= last.addingTimeInterval(-seconds) }
     }
 

@@ -15,7 +15,9 @@
       "start": "08:00",
       "end": "09:00",
       "interval_seconds": 30
-    }
+    },
+    "mode": "daily",
+    "daily_at": "12:00"
   },
   "alert": {
     "threshold_yuan": 20,
