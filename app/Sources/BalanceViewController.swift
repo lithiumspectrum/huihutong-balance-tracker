@@ -71,8 +71,8 @@ final class PillView: FlippedView {
 /// 自绘的时间范围选择器（不用 NSSegmentedControl，避免系统蓝主题冲突）
 final class WindowSelector: FlippedView {
     var onChange: ((Int) -> Void)?
-    private(set) var selected = 0
-    private let titles = ["30 天", "90 天", "全部"]
+    private(set) var selected = 1
+    private let titles = ["7 天", "30 天", "90 天", "全部"]
     private var chips: [NSView] = []
     private var labels: [NSTextField] = []
 
@@ -321,7 +321,9 @@ final class BalanceViewController: NSViewController {
         case .none: color = Theme.dim
         }
         pill.update(text: store.healthText, color: color)
-        sampleTimeLabel.stringValue = store.latestDate.map { "采样于 " + Self.stamp($0) } ?? ""
+        // 每日模式下表头跟随"当天的点"，否则会出现"采样于 16:34"但曲线最后一个点在 09:44
+        let headerDate = store.dailyMode ? store.dailyPoints.last?.date : store.latestDate
+        sampleTimeLabel.stringValue = headerDate.map { "采样于 " + Self.stamp($0) } ?? ""
         failLabel.stringValue = store.consecutiveFails > 0 ? "连续 \(store.consecutiveFails) 次采样失败" : ""
 
         let insufficient = store.samples.count < 8
@@ -376,8 +378,9 @@ final class BalanceViewController: NSViewController {
 
     private func secondsForSelection() -> TimeInterval? {
         switch selector.selected {
-        case 0: return 30 * 86400
-        case 1: return 90 * 86400
+        case 0: return 7 * 86400
+        case 1: return 30 * 86400
+        case 2: return 90 * 86400
         default: return nil          // 全部
         }
     }

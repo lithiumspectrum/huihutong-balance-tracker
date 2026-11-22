@@ -90,7 +90,7 @@
   <header>
     <div class="h-left">
       <h1>__ROOM_LABEL__ · 水电余额</h1>
-      <p>每小时采样一次；上游数据每 2 小时同步，曲线呈阶梯状属正常现象</p>
+      <p>每天 12:00 采一次；一天一个点（当天结算后），充值后手动补采会多一个台阶点</p>
     </div>
     <div class="h-right">
       生成于 <span id="gen">—</span><br>
@@ -143,7 +143,7 @@
 
   <footer>
     <b>数据来源</b>：慧湖通小程序余额接口（getRoomBalance），仅读取本人房间数据。<br>
-    <b>注意</b>：上游显示余额每 2 小时同步一次，非实时；凌晨 0:00–2:00 为结算时段，此时段充值不到账。<br>
+    <b>注意</b>：上游显示的余额有同步延迟，不是实时；扣费集中在上半天。凌晨 0:00–2:00 为结算时段，此时段充值不到账。<br>
     <div id="coverageNote" style="margin-top:8px;"></div>
   </footer>
 </div>
@@ -152,7 +152,7 @@
 const STATE = __STATE_JSON__;
 const DAILY = STATE.mode === "daily";
 const WINDOWS = DAILY
-  ? {"30d": 30*864e5, "90d": 90*864e5, "all": Infinity}
+  ? {"7d": 7*864e5, "30d": 30*864e5, "90d": 90*864e5, "all": Infinity}
   : {"24h": 24*3600*1000, "7d": 7*24*3600*1000, "30d": 30*24*3600*1000,
      "90d": 90*24*3600*1000, "all": Infinity};
 let win = WINDOWS[STATE.default_window] ? STATE.default_window : "30d";
@@ -532,7 +532,7 @@ let rt = null;
 window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(draw, 120); });
 
 if(DAILY){
-  document.querySelectorAll('.tab[data-w="24h"], .tab[data-w="7d"]').forEach(b => { b.style.display = "none"; });
+  document.querySelectorAll('.tab[data-w="24h"]').forEach(b => { b.style.display = "none"; });
   el("s2k").textContent = "最近一次结算消耗";
   el("legend").innerHTML =
     '<span><i class="solid"></i>每日余额（结算后）</span>' +
