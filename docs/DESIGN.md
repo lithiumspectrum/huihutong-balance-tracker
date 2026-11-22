@@ -173,6 +173,7 @@ meta   (key, value)          -- 预留
 | "立即采样"走 `Process` 调 `tracker.py fetch` | 复用同一套采集/告警/落库逻辑，不在 App 里再写一份网络请求 |
 | 阈值改动用 `NSAlert` + `accessoryView` | 改完直接写回 `config.json`，CLI 与 App 看到的是同一个阈值 |
 | 登录自启用 LaunchAgent | `RunAtLoad` + `LimitLoadToSessionType=Aqua`，只在图形会话里拉起，重启后自动回到菜单栏 |
+| 曲线悬停用 `NSTrackingArea` | 网页版光标移到曲线上会显示该点金额，App 之前没有。用 `mouseMoved` 命中横轴最近的点，画竖向参考线 + 金额气泡，充值点额外标注「充值后」，行为与网页对齐 |
 
 排障经验（真实踩到的）：
 
@@ -185,6 +186,8 @@ meta   (key, value)          -- 预留
 
 5. **canvas 高度自反馈放大**。`draw()` 里用 `canvas.getAttribute("height")` 取逻辑高度，紧接着又 `canvas.height = cssH * dpr` 把 DPR 倍率写回同一个属性；CSS 只给了 `width:100%`，元素高度跟着属性走。于是每画一次高度翻一倍：360→720→1440→…→顶到引擎上限，实测 CSS 高度 8,388,608px、页面总高 838 万像素。修法：逻辑高度用 JS 常量 `CHART_H`，并显式写 `canvas.style.height`，**永远不要从自己写回的属性里回读尺寸**。
 6. 纵轴刻度小数位原来按数值大小决定（`abs(v)>=10` 保留 0 位，否则 1 位），结果同一个轴里出现 `¥0.0` 与 `¥100`。改成按刻度步长推导，并把 `-0.0` 归正为 0。
+
+App 自查也不只看截图：`--render out.png` 离屏出图，`--hover-test` 横向模拟光标扫过并断言每次都能命中（移出绘图区后应清空），`BALANCEBAR_HOVER_INDEX=n` 把第 n 个点强制当作悬停目标以便截图核对气泡排版。
 
 自查办法（比肉眼可靠）：在页面里读一次几何，正常应满足 `canvasAttr.h == 360 * dpr`、`cssRect.h == 360`、`bodyH` 在千级。若 `bodyH` 上百万，就是回到了第 5 条的坑。
 
