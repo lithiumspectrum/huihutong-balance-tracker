@@ -68,7 +68,7 @@ open /Applications/BalanceBar.app
 
 - **职责边界**：App 只读 `data/balance.sqlite3`（`import SQLite3`，只读打开），不写库、不负责采样；每天 12:00 的那次采样仍由 launchd 的 `com.shuoli.balance-tracker` 完成，两者共享同一份数据。
 - **界面**：`¥149.43` 大字余额、状态胶囊（余额充足 / 余额偏低 / 鉴权失败 / 无数据）、日均消耗 · 近 24 小时 · 预计可用三宫格、`NSBezierPath` 手绘曲线（7 天 / 30 天 / 90 天 / 全部，每天一个点、充值点为琥珀色，含阈值虚线）、最近变动列表。
-- **交互**：`立即采样` 内部调 `tracker.py fetch`；`阈值 ¥20` 弹对话框改阈值（写回 `config.json`）；`完整页面` 打开 `dashboard.html`；`退出` 关闭 App（采样任务照常运行）。
+- **交互**：曲线支持鼠标悬停，显示该点的金额与日期（充值点标注「充值后」），与网页版一致；`立即采样` 内部调 `tracker.py fetch`；`阈值 ¥20` 弹对话框改阈值（写回 `config.json`）；`完整页面` 打开 `dashboard.html`；`退出` 关闭 App（采样任务照常运行）。
 - **自启**：`~/Library/LaunchAgents/com.shuoli.balancebar.login.plist`，`RunAtLoad` + `LimitLoadToSessionType=Aqua`，仅在有图形登录会话时拉起。
 - **卸载**：
   ```bash

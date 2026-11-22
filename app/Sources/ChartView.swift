@@ -46,6 +46,19 @@ final class ChartView: NSView {
         let recharge: Bool
     }
 
+    /// 上一次绘制算出的坐标映射，供鼠标悬停命中最近点用
+    private struct Layout {
+        let plot: NSRect
+        let t0: TimeInterval
+        let t1: TimeInterval
+        let yMin: Double
+        let yMax: Double
+        let pts: [Pt]
+    }
+
+    private var layout: Layout?
+    private var hoveredIndex: Int?
+
     override func draw(_ dirtyRect: NSRect) {
         Theme.panel.setFill()
         bounds.fill()
@@ -152,6 +165,137 @@ final class ChartView: NSView {
         } else {
             drawDense(pts, x: x, y: y, plot: plot)
         }
+
+        // 记住这次绘制的坐标映射，鼠标移动时按它找最近点
+        layout = Layout(plot: plot, t0: t0, t1: t1, yMin: yMin, yMax: yMax, pts: pts)
+
+        // 离屏自查用：BALANCEBAR_HOVER_INDEX=n 强制把第 n 个点当作悬停目标
+        if hoveredIndex == nil, let forced = ProcessInfo.processInfo.environment["BALANCEBAR_HOVER_INDEX"],
+           let index = Int(forced), pts.indices.contains(index) {
+            hoveredIndex = index
+        }
+        if let index = hoveredIndex, !pts.indices.contains(index) { hoveredIndex = pts.count - 1 }
+        drawHover()
+    }
+
+    // MARK: - 悬停提示（与网页版一致：竖向参考线 + 金额 + 时间）
+
+    private func drawHover() {
+        guard let layout, let index = hoveredIndex, layout.pts.indices.contains(index) else { return }
+        let point = layout.pts[index]
+        let plot = layout.plot
+        let xPos = plot.minX + CGFloat((point.t - layout.t0) / (layout.t1 - layout.t0)) * plot.width
+        let yPos = plot.maxY - CGFloat((point.v - layout.yMin) / (layout.yMax - layout.yMin)) * plot.height
+
+        // 竖向参考线
+        let guide = NSBezierPath()
+        guide.move(to: NSPoint(x: xPos, y: plot.minY))
+        guide.line(to: NSPoint(x: xPos, y: plot.maxY))
+        guide.setLineDash([3, 3], count: 2, phase: 0)
+        NSColor.white.withAlphaComponent(0.32).setStroke()
+        guide.lineWidth = 1
+        guide.stroke()
+
+        // 命中点放大
+        let dot = NSBezierPath(ovalIn: NSRect(x: xPos - 3.6, y: yPos - 3.6, width: 7.2, height: 7.2))
+        (point.v < threshold ? Theme.bad : Theme.accent).setFill()
+        dot.fill()
+
+        // 文案
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = dailyMode ? "MM-dd" : "MM-dd HH:mm"
+        let money = "¥" + String(format: "%.2f", point.v)
+        let stamp = formatter.string(from: Date(timeIntervalSince1970: point.t))
+        let moneyAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: Theme.text
+        ]
+        let dimAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 9.5),
+            .foregroundColor: Theme.dim
+        ]
+        let rechargeAttr: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 9.5),
+            .foregroundColor: Theme.warn
+        ]
+        let moneySize = (money as NSString).size(withAttributes: moneyAttrs)
+        let stampSize = (stamp as NSString).size(withAttributes: dimAttrs)
+        let tag = point.recharge ? "充值后" : ""
+        let tagSize = (tag as NSString).size(withAttributes: rechargeAttr)
+
+        let boxW = max(moneySize.width, stampSize.width + (tag.isEmpty ? 0 : tagSize.width + 8)) + 20
+        let boxH: CGFloat = 42
+        var boxX = xPos + 12
+        if boxX + boxW > bounds.maxX - 6 { boxX = xPos - boxW - 12 }
+        boxX = max(bounds.minX + 6, boxX)
+        var boxY = yPos - boxH - 8
+        if boxY < bounds.minY + 4 { boxY = yPos + 12 }
+
+        let box = NSBezierPath(roundedRect: NSRect(x: boxX, y: boxY, width: boxW, height: boxH),
+                               xRadius: 8, yRadius: 8)
+        Theme.bg.withAlphaComponent(0.96).setFill()
+        box.fill()
+        Theme.line.setStroke()
+        box.lineWidth = 1
+        box.stroke()
+
+        (money as NSString).draw(at: NSPoint(x: boxX + 10, y: boxY + 8), withAttributes: moneyAttrs)
+        (stamp as NSString).draw(at: NSPoint(x: boxX + 10, y: boxY + 25), withAttributes: dimAttrs)
+        if !tag.isEmpty {
+            (tag as NSString).draw(at: NSPoint(x: boxX + 10 + stampSize.width + 8, y: boxY + 25),
+                                   withAttributes: rechargeAttr)
+        }
+    }
+
+    // MARK: - 鼠标悬停
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: bounds,
+                                       options: [.mouseMoved, .mouseEnteredAndExited,
+                                                 .activeInKeyWindow, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        hover(at: convert(event.locationInWindow, from: nil))
+    }
+
+    /// 命中逻辑单独抽出来，便于离屏自检（`--hover-test`）不依赖真实鼠标
+    func hover(at location: NSPoint) {
+        guard let layout, !layout.pts.isEmpty else { return }
+        let plot = layout.plot
+        guard location.x >= plot.minX - 10, location.x <= plot.maxX + 10,
+              location.y >= plot.minY - 10, location.y <= plot.maxY + 10 else {
+            clearHover()
+            return
+        }
+        var best = 0
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+        for (index, point) in layout.pts.enumerated() {
+            let xPos = plot.minX + CGFloat((point.t - layout.t0) / (layout.t1 - layout.t0)) * plot.width
+            let distance = abs(xPos - location.x)
+            if distance < bestDistance { bestDistance = distance; best = index }
+        }
+        if hoveredIndex != best {
+            hoveredIndex = best
+            needsDisplay = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        clearHover()
+    }
+
+    /// 自查用：当前命中的点序号（没有命中时为 nil）
+    func debugHoveredIndex() -> Int? { hoveredIndex }
+
+    private func clearHover() {
+        guard hoveredIndex != nil else { return }
+        hoveredIndex = nil
+        needsDisplay = true
     }
 
     // MARK: - 每日曲线：一天一个点，只连线，不铺面积
