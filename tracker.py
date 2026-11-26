@@ -368,6 +368,25 @@ def api_balance(cfg: dict, token: str) -> float:
     return parse_money(payload.get("result"))
 
 
+def api_rooms(cfg: dict, token: str, area_id) -> list:
+    """查该片区下已绑定的房间。返回 [{"id": <roomId>, "gongyu": …, "loudong": …, …}]"""
+    url = "%s/proxy/qy/sdcz/getDefault?areaId=%s" % (cfg["api"]["base"], area_id)
+    status, body = http_get(url, client_headers(token), cfg["api"]["timeout_seconds"])
+    if status != 200:
+        raise RuntimeError("房间接口 HTTP %s：%s" % (status, body[:200]))
+    payload = json.loads(body)
+    result = payload.get("result")
+    rooms = []
+    if isinstance(result, dict):
+        for _, items in result.items():
+            for item in (items or []):
+                if isinstance(item, dict) and item.get("id"):
+                    rooms.append(item)
+    elif isinstance(result, list):
+        rooms = [x for x in result if isinstance(x, dict) and x.get("id")]
+    return rooms
+
+
 def fetch_balance(cfg: dict, sec: dict, allow_login: bool = True) -> dict:
     """
     采一次余额。返回 {"ok": bool, "balance": float|None, "raw": str, "relogin": bool, "error": str}
@@ -1099,7 +1118,7 @@ def cmd_status(args) -> int:
 
     try:
         out = subprocess.run(["launchctl", "list"], capture_output=True, text=True, timeout=10).stdout
-        line = [row for row in out.splitlines() if "com.shuoli.balance-tracker" in row]
+        line = [row for row in out.splitlines() if "io.github.lithiumspectrum.balance-tracker" in row]
         print("launchd : " + (line[0].strip() if line else "未安装（用 scripts/install_launchd.sh 安装）"))
     except Exception:                                     # noqa: BLE001
         print("launchd : 无法查询")
@@ -1161,7 +1180,7 @@ def cmd_doctor(args) -> int:
     print("== 6. 定时任务 ==")
     try:
         out = subprocess.run(["launchctl", "list"], capture_output=True, text=True, timeout=10).stdout
-        if "com.shuoli.balance-tracker" in out:
+        if "io.github.lithiumspectrum.balance-tracker" in out:
             print("   OK  launchd 已加载")
         else:
             print("   ..  未安装（scripts/install_launchd.sh）")
@@ -1175,6 +1194,88 @@ def cmd_doctor(args) -> int:
 
     print("\n结论：" + ("全部通过" if ok_all else "存在失败项，见上方 !! 行"))
     return 0 if ok_all else 1
+
+
+def cmd_setup(args) -> int:
+    """首次配置：写入 openid/unionId，自动查房间号并验证余额。
+
+    所有个人身份都在 secrets.json / config.json 里，代码不含硬编码，
+    因此这个命令既可以给本机用，也可以给任何 fork 的人用。
+    """
+    cfg, sec = load_config(), load_secrets()
+
+    openid = (args.openid or sec.get("openid") or "").strip()
+    unionid = (args.unionid or sec.get("unionid") or "").strip()
+    if not openid and sys.stdin.isatty():
+        openid = input("openId（微信小程序登录换取，28 位左右）: ").strip()
+    if not unionid and sys.stdin.isatty():
+        unionid = input("unionId: ").strip()
+    if not openid or not unionid:
+        print("缺少 openId / unionId。", file=sys.stderr)
+        print("获取方式见 docs/API.md 第 7.2 节：小程序抓一次 certificateLogin 响应即可，二者长期不变。", file=sys.stderr)
+        return 2
+
+    area = args.area or cfg["room"].get("apartment_id") or 16
+    try:
+        area = int(area)
+    except (TypeError, ValueError):
+        print("公寓片区 ID 必须是整数：%r" % (area,), file=sys.stderr)
+        return 2
+
+    sec["openid"], sec["unionid"] = openid, unionid
+    save_secrets(sec)
+    print("已写入 secrets.json（权限 600）：openid=%s unionid=%s"
+          % (mask(openid), mask(unionid)))
+
+    token = api_login(cfg, sec)
+    print("登录成功，token=%s" % mask(token))
+
+    rooms = api_rooms(cfg, token, area)
+    if not rooms:
+        print("片区 %s 下没有查到绑定房间，请确认 areaId 是否正确。" % area, file=sys.stderr)
+        return 1
+
+    if args.room_id:
+        matched = [r for r in rooms if str(r.get("id")) == str(args.room_id)]
+        if not matched:
+            print("指定的 roomId 不在返回列表里：%s" % args.room_id, file=sys.stderr)
+            return 1
+        room = matched[0]
+    elif len(rooms) == 1:
+        room = rooms[0]
+    else:
+        print("查到 %d 个房间：" % len(rooms))
+        for i, r in enumerate(rooms, 1):
+            print("  %d) %s %s-%s %s（id=%s）"
+                  % (i, r.get("gongyu", ""), r.get("loudong", ""), r.get("louceng", ""),
+                     r.get("room", ""), r.get("id")))
+        if not sys.stdin.isatty():
+            print("非交互模式下默认取第 1 个；如需指定请加 --room-id", file=sys.stderr)
+            room = rooms[0]
+        else:
+            pick = input("选第几个（回车取 1）: ").strip() or "1"
+            try:
+                room = rooms[int(pick) - 1]
+            except (ValueError, IndexError):
+                print("序号无效：%s" % pick, file=sys.stderr)
+                return 2
+
+    label = (args.label or "%s %s-%s %s"
+             % (room.get("gongyu", ""), room.get("loudong", ""),
+                room.get("louceng", ""), room.get("room", ""))).strip()
+    cfg["room"] = {"label": label, "apartment_id": area, "room_id": str(room["id"])}
+    if args.webhook:
+        cfg["alert"]["feishu_webhook"] = args.webhook
+    if args.threshold is not None:
+        cfg["alert"]["threshold_yuan"] = float(args.threshold)
+    save_config(cfg)
+
+    balance = api_balance(cfg, token)
+    print("房间：%s" % label)
+    print("room_id（余额接口用）：%s" % cfg["room"]["room_id"])
+    print("当前余额：¥%.2f" % balance)
+    print("下一步：./scripts/install_launchd.sh 安装每天 12:00 的采样任务")
+    return 0
 
 
 def cmd_login(args) -> int:
@@ -1285,6 +1386,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doctor = sub.add_parser("doctor", help="逐项自检：配置/凭据/网络/登录/数据库/定时")
     p_doctor.set_defaults(func=cmd_doctor)
+
+    p_setup = sub.add_parser("setup", help="首次配置：写入 openid/unionId，自动查房间并验证余额")
+    p_setup.add_argument("--openid", help="小程序登录返回的 openId（长期不变）")
+    p_setup.add_argument("--unionid", help="小程序登录返回的 unionId（长期不变）")
+    p_setup.add_argument("--area", type=int, help="公寓片区 ID（默认沿用 config，通常 16）")
+    p_setup.add_argument("--room-id", dest="room_id", help="多房间时指定 getDefault 返回的 id")
+    p_setup.add_argument("--label", help="自定义房间显示名")
+    p_setup.add_argument("--webhook", help="顺便设置飞书机器人 webhook")
+    p_setup.add_argument("--threshold", type=float, help="顺便设置低余额阈值（元）")
+    p_setup.set_defaults(func=cmd_setup)
 
     p_login = sub.add_parser("login", help="强制重新登录（换取新 token 并验证余额）")
     p_login.set_defaults(func=cmd_login)

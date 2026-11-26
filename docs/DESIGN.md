@@ -191,6 +191,16 @@ App 自查也不只看截图：`--render out.png` 离屏出图，`--hover-test` 
 
 自查办法（比肉眼可靠）：在页面里读一次几何，正常应满足 `canvasAttr.h == 360 * dpr`、`cssRect.h == 360`、`bodyH` 在千级。若 `bodyH` 上百万，就是回到了第 5 条的坑。
 
+### 6.2 配置与身份：不含任何硬编码
+
+| 决策 | 理由 |
+|---|---|
+| App 不含本机路径 | 早期 `Paths.projectDir` 直接写死了作者的 `~/Doubao/...`，别人 clone 下来必然读不到数据。改为"环境变量 → 用户选择 → 构建时注入（仅开发）"，发布版 `Info.plist` 的 `ProjectDir` 留空 |
+| openId / unionId 只在本机 `secrets.json` | 代码、示例文件、文档、Git 历史全都不含真实值；首次运行由设置面板收集，交给 `tracker.py setup` 写入并 `chmod 600` |
+| 空目录自动铺骨架 | 发布包内置 `Resources/project/`（tracker.py、模板、脚本、示例配置）。选空目录时复制出去，因此"只装一个 App"也能跑 |
+| 房间号自动发现 | `setup` 用 token 调 `getDefault?areaId=` 拿绑定房间，不再要求用户手工填那串 19 位 `roomId` |
+| 发布包双架构 + ad-hoc 签名 | `swiftc` 分别编 arm64/x86_64 后 `lipo` 合并；`codesign --sign -` 让本机可直接运行。未做公证，首次打开需右键→打开 |
+
 ## 7. 为什么不用 / 不用什么
 
 | 方案 | 否决理由 |

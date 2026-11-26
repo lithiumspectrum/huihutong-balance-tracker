@@ -161,6 +161,7 @@ final class BalanceViewController: NSViewController {
     private let dashboardButton = NSButton(title: "完整页面", target: nil, action: nil)
     private let footerLabel = makeLabel("", size: 9.5, color: Theme.dim)
     private let quitButton = NSButton(title: "退出", target: nil, action: nil)
+    private var thresholdButton: NSButton?
 
     private var toastTimer: Timer?
 
@@ -189,8 +190,9 @@ final class BalanceViewController: NSViewController {
         root.addSubview(roomLabel)
         root.addSubview(subtitleLabel)
 
-        let settingsButton = NSButton(title: "", target: self, action: #selector(editThreshold))
+        let settingsButton = NSButton(title: "", target: self, action: #selector(openSettingsMenu))
         settingsButton.frame = NSRect(x: width - margin - 92, y: 13, width: 92, height: 22)
+        thresholdButton = settingsButton
         settingsButton.attributedTitle = NSAttributedString(
             string: "阈值 ¥" + String(format: "%.0f", store.threshold),
             attributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
@@ -426,6 +428,40 @@ final class BalanceViewController: NSViewController {
         NSApp.terminate(nil)
     }
 
+    // 顶部的阈值小按钮现在弹出菜单：阈值、数据目录、定时任务都在这里
+    @objc private func openSettingsMenu() {
+        let menu = NSMenu()
+        func add(_ title: String, _ action: Selector) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
+        add("修改阈值…", #selector(editThreshold))
+        add("选择数据目录…", #selector(chooseDirectory))
+        add("安装每日采样任务…", #selector(installLaunchd))
+        add("打开数据目录", #selector(revealProjectDir))
+        let point = NSPoint(x: thresholdButton?.frame.minX ?? 300,
+                            y: (thresholdButton?.frame.maxY ?? 30) + 4)
+        menu.popUp(positioning: nil, at: point, in: view)
+    }
+
+    @objc private func chooseDirectory() {
+        SetupFlow.changeDirectory(store: store)
+        refresh()
+    }
+
+    @objc private func installLaunchd() {
+        SetupFlow.installLaunchd()
+    }
+
+    @objc private func revealProjectDir() {
+        guard Paths.configured else {
+            SetupFlow.alert("还未配置", "先通过「选择数据目录…」指定一个目录。")
+            return
+        }
+        NSWorkspace.shared.open(URL(fileURLWithPath: Paths.projectDir))
+    }
+
     @objc private func editThreshold() {
         let alert = NSAlert()
         alert.messageText = "设置低余额提醒阈值"
@@ -456,9 +492,7 @@ final class BalanceViewController: NSViewController {
     }
 
     private func thresholdButtonTitle(_ value: Double) {
-        guard let button = view.subviews.compactMap({ $0 as? NSButton }).first(where: {
-            $0.action == #selector(editThreshold)
-        }) else { return }
+        guard let button = thresholdButton else { return }
         button.attributedTitle = NSAttributedString(
             string: "阈值 ¥" + String(format: "%.0f", value),
             attributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .medium),

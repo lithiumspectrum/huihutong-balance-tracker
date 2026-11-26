@@ -7,6 +7,32 @@
 
 当前监控的房间：见本机 `config.json` 的 `room.label`（仓库里的示例文件已脱敏）
 
+**代码里没有任何个人身份或本机路径**：openId / unionId 只存在本机 `secrets.json`（600 权限、已 gitignore），数据目录由用户自己选。因此换一个人用，装完 App 在界面里填自己的 openId 即可。
+
+---
+
+## 0. 安装（两种方式）
+
+**A. 直接装发布包（推荐）**
+
+1. 从 Releases 下载 `BalanceBar-x.y.z.dmg`，打开后把 `BalanceBar.app` 拖进 Applications
+2. 首次打开若提示"无法验证开发者"：右键图标 → 打开（App 未做 Apple 公证，属正常提示）
+3. 启动后按向导选一个数据目录（空目录即可，App 会自动铺好 `tracker.py`、模板与配置骨架）
+4. 在"配置账号"里填小程序抓包得到的 openId / unionId，保存时会自动换 token、查房间号、验证余额
+5. 点"阈值 ¥xx"按钮 →"安装每日采样任务…"，即装好每天 12:00 的定时采样
+
+**B. 从源码跑（开发者）**
+
+```bash
+git clone git@github.com:lithiumspectrum/huihutong-balance-tracker.git
+cd huihutong-balance-tracker
+./tracker.py setup            # 交互式：填 openid / unionid，自动查房间
+./scripts/install_launchd.sh  # 装每天 12:00 的定时任务
+./app/build.sh --install      # 编译并安装菜单栏 App
+```
+
+打发布包：`./scripts/make_release.sh`（产出 `dist/BalanceBar-x.y.z.{dmg,zip,sha256}`）
+
 ---
 
 ## 1. 它做了什么
@@ -48,8 +74,10 @@ huihutong-balance-tracker/
 ├── .githooks/pre-commit       # 提交前拦截 token/openId 泄漏
 ├── app/                       # 原生菜单栏 App（可选，日常查看用）
 │   ├── Sources/*.swift        # AppKit + Core Graphics，无第三方依赖
-│   ├── build.sh               # build = 编译；--install 装进 /Applications 并设登录自启
+│   ├── Sources/Setup.swift    # 首次配置：选数据目录、填 openId、铺骨架
+│   ├── build.sh               # 编译；--install 装进 /Applications；--release 出通用二进制
 │   ├── install_login_item.sh  # 登录自启（写 LaunchAgent plist）
+│   ├── Resources/project/     # ★构建时注入的运行文件，首次初始化目录时铺出去
 │   ├── Info.plist             # LSUIElement=1（只在菜单栏，不进 Dock）
 │   └── build/                 # ★编译产物（已被 git 忽略）
 └── docs/{API.md,DESIGN.md}
@@ -66,14 +94,14 @@ cd app
 open /Applications/BalanceBar.app
 ```
 
-- **职责边界**：App 只读 `data/balance.sqlite3`（`import SQLite3`，只读打开），不写库、不负责采样；每天 12:00 的那次采样仍由 launchd 的 `com.shuoli.balance-tracker` 完成，两者共享同一份数据。
+- **职责边界**：App 只读 `data/balance.sqlite3`（`import SQLite3`，只读打开），不写库、不负责采样；每天 12:00 的那次采样仍由 launchd 的 `io.github.lithiumspectrum.balance-tracker` 完成，两者共享同一份数据。
 - **界面**：`¥149.43` 大字余额、状态胶囊（余额充足 / 余额偏低 / 鉴权失败 / 无数据）、日均消耗 · 近 24 小时 · 预计可用三宫格、`NSBezierPath` 手绘曲线（7 天 / 30 天 / 90 天 / 全部，每天一个点、充值点为琥珀色，含阈值虚线）、最近变动列表。
 - **交互**：曲线支持鼠标悬停，显示该点的金额与日期（充值点标注「充值后」），与网页版一致；`立即采样` 内部调 `tracker.py fetch`；`阈值 ¥20` 弹对话框改阈值（写回 `config.json`）；`完整页面` 打开 `dashboard.html`；`退出` 关闭 App（采样任务照常运行）。
-- **自启**：`~/Library/LaunchAgents/com.shuoli.balancebar.login.plist`，`RunAtLoad` + `LimitLoadToSessionType=Aqua`，仅在有图形登录会话时拉起。
+- **自启**：`~/Library/LaunchAgents/io.github.lithiumspectrum.balancebar.login.plist`，`RunAtLoad` + `LimitLoadToSessionType=Aqua`，仅在有图形登录会话时拉起。
 - **卸载**：
   ```bash
-  launchctl bootout gui/501/com.shuoli.balancebar.login
-  rm -f ~/Library/LaunchAgents/com.shuoli.balancebar.login.plist
+  launchctl bootout gui/501/io.github.lithiumspectrum.balancebar.login
+  rm -f ~/Library/LaunchAgents/io.github.lithiumspectrum.balancebar.login.plist
   rm -rf /Applications/BalanceBar.app
   ```
 - **为什么是纯 AppKit 而不是 SwiftUI**：本机只装了 Command Line Tools、没有完整 Xcode，SwiftUI 的 `@State` / `@StateObject` 宏插件缺失（编译器报 `external macro implementation type 'SwiftUIMacros.StateMacro' could not be found`），编译必失败。AppKit + Core Graphics（`NSBezierPath`）零宏、零第三方依赖，`swiftc` 一条命令即可出包。
@@ -116,8 +144,8 @@ git config core.hooksPath .githooks       # 启用凭据拦截钩子（clone 后
 定时任务相关（术语：`launchctl` = **launch control**，macOS 的任务调度控制命令）：
 
 ```bash
-launchctl print gui/501/com.shuoli.balance-tracker | head -30   # print：查看任务状态
-launchctl kickstart -k gui/501/com.shuoli.balance-tracker       # kickstart -k：立刻重跑一次
+launchctl print gui/501/io.github.lithiumspectrum.balance-tracker | head -30   # print：查看任务状态
+launchctl kickstart -k gui/501/io.github.lithiumspectrum.balance-tracker       # kickstart -k：立刻重跑一次
 tail -f logs/tracker.log                                        # tail -f：持续跟踪日志尾部
 ~/…/huihutong-balance-tracker/scripts/uninstall_launchd.sh                # 卸载定时任务（保留数据）
 ```

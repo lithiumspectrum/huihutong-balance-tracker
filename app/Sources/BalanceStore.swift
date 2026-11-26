@@ -26,10 +26,19 @@ struct ChangeItem {
 }
 
 enum Paths {
+    /// 数据目录解析顺序：环境变量 → 用户在 App 里选的 → 构建时注入（仅本地开发用）→ 空（未配置）
     static var projectDir: String {
+        if let v = ProcessInfo.processInfo.environment["BALANCE_TRACKER_HOME"], !v.isEmpty { return v }
         if let v = UserDefaults.standard.string(forKey: "projectDir"), !v.isEmpty { return v }
         if let v = Bundle.main.object(forInfoDictionaryKey: "ProjectDir") as? String, !v.isEmpty { return v }
-        return NSHomeDirectory() + "/Doubao/chats/2026-11-17/new-chat/huihutong-balance-tracker"
+        return ""
+    }
+
+    /// 目录里既有配置又有 tracker.py 才算可用
+    static var configured: Bool {
+        guard !projectDir.isEmpty else { return false }
+        return FileManager.default.fileExists(atPath: projectDir + "/config.json")
+            && FileManager.default.fileExists(atPath: projectDir + "/tracker.py")
     }
     static var db: String { projectDir + "/data/balance.sqlite3" }
     static var dashboard: String { projectDir + "/dashboard.html" }

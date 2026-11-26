@@ -10,7 +10,7 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.shuoli.balance-tracker</string>
+    <string>io.github.lithiumspectrum.balance-tracker</string>
 
     <key>ProgramArguments</key>
     <array>

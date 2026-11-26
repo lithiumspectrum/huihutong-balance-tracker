@@ -35,6 +35,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         store.reload()
 
+        // 首次启动（或数据目录被清掉）：先让用户选目录、填账号，否则面板是空的
+        if !Paths.configured {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                guard let self else { return }
+                if SetupFlow.ensureConfigured(store: self.store) {
+                    self.statusItem.button?.title = self.store.menuBarTitle
+                    self.controller.refresh()
+                }
+            }
+        }
+
         // 数据每小时才更新一次，60 秒读一次本地库足够了（成本是一次小查询）
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             self?.store.reload()

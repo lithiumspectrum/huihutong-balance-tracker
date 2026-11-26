@@ -24,5 +24,8 @@ __pycache__/
 app/build/
 *.app
 
+# 发布包（dmg/zip 由 make_release.sh 生成，通过 Releases 分发而不是进仓库）
+dist/
+
 # 源码里可能放本地路径的信息
 app/Info.plist.local

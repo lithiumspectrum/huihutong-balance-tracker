@@ -8,7 +8,7 @@
 set -euo pipefail
 
 APP_PATH="${1:-/Applications/BalanceBar.app}"
-LABEL="com.shuoli.balancebar.login"
+LABEL="io.github.lithiumspectrum.balancebar.login"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 UID_NUM="$(id -u)"
 

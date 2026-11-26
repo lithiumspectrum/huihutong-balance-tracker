@@ -7,7 +7,7 @@
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
-LABEL="com.shuoli.balance-tracker"
+LABEL="io.github.lithiumspectrum.balance-tracker"
 PLIST_PATH="$HOME/Library/LaunchAgents/$LABEL.plist"
 UID_NUM="$(id -u)"
 

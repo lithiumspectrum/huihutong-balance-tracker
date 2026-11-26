@@ -15,7 +15,7 @@
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LABEL="com.shuoli.balance-tracker"
+LABEL="io.github.lithiumspectrum.balance-tracker"
 AGENTS_DIR="$HOME/Library/LaunchAgents"
 PLIST_PATH="$AGENTS_DIR/$LABEL.plist"
 PYTHON="/usr/bin/python3"

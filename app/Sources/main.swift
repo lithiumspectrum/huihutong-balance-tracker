@@ -66,6 +66,15 @@ if CommandLine.arguments.contains("--hover-test") {
     exit(failures == 0 ? 0 : 2)
 }
 
+// 目录初始化自检：--scaffold-test <目录>，验证 App 内置资源能铺成可运行目录
+if let flag = CommandLine.arguments.firstIndex(of: "--scaffold-test"),
+   CommandLine.arguments.count > flag + 1 {
+    let dir = CommandLine.arguments[flag + 1]
+    let ok = SetupFlow.scaffold(at: dir)
+    print("SCAFFOLD \(ok ? "OK" : "FAIL") \(dir)")
+    exit(ok ? 0 : 1)
+}
+
 let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)

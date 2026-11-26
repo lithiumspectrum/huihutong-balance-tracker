@@ -7,7 +7,7 @@
     <key>CFBundleDisplayName</key>
     <string>宿舍余额</string>
     <key>CFBundleIdentifier</key>
-    <string>com.shuoli.balancebar</string>
+    <string>io.github.lithiumspectrum.balancebar</string>
     <key>CFBundleExecutable</key>
     <string>BalanceBar</string>
     <key>CFBundlePackageType</key>
