@@ -65,6 +65,7 @@ enum SetupFlow {
         panel.allowsMultipleSelection = false
         panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory())
 
+        NSApp.activate(ignoringOtherApps: true)   // 菜单栏 App 无 Dock 图标，不激活的话面板可能藏在别的窗口后面
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
         return url.path
     }
