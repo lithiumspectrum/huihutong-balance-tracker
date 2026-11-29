@@ -56,13 +56,18 @@ final class ChartView: NSView {
         return Calendar.current.startOfDay(for: date)
     }
 
-    /// 这条样本是否落在计费窗口内或之后（值里可能含当天的部分扣费）
-    private func isLateSample(_ timestamp: TimeInterval) -> Bool {
-        let date = Date(timeIntervalSince1970: timestamp)
-        let comps = Calendar.current.dateComponents([.hour, .minute], from: date)
-        let minutes = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
-        return Double(minutes) * 60 >= boundaryOffset
+    /// 横轴"一天一格"用的日序号：先按计费边界把时刻归到"余额所属日"，再换算成第几天
+    private func dayIndex(_ timestamp: TimeInterval) -> Int {
+        let day = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: timestamp - boundaryOffset))
+        return Calendar.current.dateComponents([.day], from: Self.dayAnchor, to: day).day ?? 0
     }
+
+    /// 日序号 → 日期（只用来生成 "11-29" 这种刻度文字）
+    private static func date(forDayIndex index: Int) -> Date {
+        Calendar.current.date(byAdding: .day, value: index, to: dayAnchor) ?? dayAnchor
+    }
+
+    private static let dayAnchor = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: 0))
 
     override var isFlipped: Bool { true }
 
@@ -71,6 +76,7 @@ final class ChartView: NSView {
         let t: TimeInterval
         let v: Double
         let recharge: Bool
+        let day: Int
     }
 
     /// 上一次绘制算出的坐标映射，供鼠标悬停命中最近点用
@@ -81,6 +87,8 @@ final class ChartView: NSView {
         let yMin: Double
         let yMax: Double
         let pts: [Pt]
+        /// 每个点算好的横坐标，悬停命中直接用它（每日模式是等宽格子，不能用时间换算）
+        let pointXs: [CGFloat]
     }
 
     private var layout: Layout?
@@ -91,8 +99,13 @@ final class ChartView: NSView {
         bounds.fill()
 
         let pts: [Pt] = dailyMode
-            ? dailyPoints.map { Pt(t: $0.date.timeIntervalSince1970, v: $0.value, recharge: $0.isRecharge) }
-            : samples.map { Pt(t: $0.date.timeIntervalSince1970, v: $0.value, recharge: false) }
+            ? dailyPoints.map {
+                Pt(t: $0.date.timeIntervalSince1970, v: $0.value, recharge: $0.isRecharge,
+                   day: dayIndex($0.date.timeIntervalSince1970))
+            }
+            : samples.map {
+                Pt(t: $0.date.timeIntervalSince1970, v: $0.value, recharge: false, day: 0)
+            }
 
         guard pts.count >= 2 else {
             let text = pts.isEmpty ? "暂无采样数据" : "数据点不足，等待累计"
@@ -115,8 +128,17 @@ final class ChartView: NSView {
         let pad = max(0.5, (hi - lo) * 0.12)
         let yMin = lo - pad, yMax = hi + pad
 
-        func x(_ t: TimeInterval) -> CGFloat {
-            plot.minX + CGFloat((t - t0) / (t1 - t0)) * plot.width
+        // 每日模式：一天一格、宽度相等；充值点在同一格里右移 0.22 格，避免和结算点重叠
+        let days = dailyMode ? pts.map(\.day) : [0]
+        let d0 = days.min() ?? 0, d1 = days.max() ?? 0
+        let slotW = plot.width / CGFloat(max(1, d1 - d0 + 1))
+
+        func x(_ p: Pt) -> CGFloat {
+            if dailyMode {
+                let frac = CGFloat(p.day - d0) + 0.5 + (p.recharge ? 0.22 : 0)
+                return plot.minX + frac * slotW
+            }
+            return plot.minX + CGFloat((p.t - t0) / (t1 - t0)) * plot.width
         }
         func y(_ v: Double) -> CGFloat {
             plot.maxY - CGFloat((v - yMin) / (yMax - yMin)) * plot.height
@@ -154,21 +176,31 @@ final class ChartView: NSView {
             tickValue += step
         }
 
-        // ---- 横轴时间 ----
+        // ---- 横轴 ----
         let dateFormatter = DateFormatter()
         dateFormatter.locale = Locale(identifier: "zh_CN")
         dateFormatter.dateFormat = dailyMode ? "MM-dd" : "MM-dd HH:mm"
-        for index in 0...3 {
-            let t = t0 + (t1 - t0) * Double(index) / 3.0
-            // 绘图区右侧留了 6% 空白，t1 会超出最后一个点；天级标签要夹到最后一个点，
-            // 否则右端会多出一个"其实是空的"日期
-            let clamped = dailyMode ? min(t, pts.last?.t ?? t) : t
-            let labelDate = dailyMode ? balanceDay(of: clamped) : Date(timeIntervalSince1970: t)
-            let label = dateFormatter.string(from: labelDate)
-            let size = (label as NSString).size(withAttributes: tickAttrs)
-            var xPos = x(t) - size.width / 2
-            xPos = min(max(plot.minX, xPos), plot.maxX - size.width)
-            (label as NSString).draw(at: NSPoint(x: xPos, y: plot.maxY + 6), withAttributes: tickAttrs)
+        if dailyMode {
+            // 一格一天，刻度按格抽；首尾两天一定有标签，且标签落在格子中央
+            let count = d1 - d0 + 1
+            let want = min(count, max(2, min(4, count)))
+            for index in 0..<want {
+                let slot = d0 + Int((Double(index) * Double(count - 1) / Double(max(1, want - 1))).rounded())
+                let label = dateFormatter.string(from: Self.date(forDayIndex: slot))
+                let size = (label as NSString).size(withAttributes: tickAttrs)
+                let center = plot.minX + (CGFloat(slot - d0) + 0.5) * slotW
+                let xPos = min(max(plot.minX, center - size.width / 2), plot.maxX - size.width)
+                (label as NSString).draw(at: NSPoint(x: xPos, y: plot.maxY + 6), withAttributes: tickAttrs)
+            }
+        } else {
+            for index in 0...3 {
+                let t = t0 + (t1 - t0) * Double(index) / 3.0
+                let label = dateFormatter.string(from: Date(timeIntervalSince1970: t))
+                let size = (label as NSString).size(withAttributes: tickAttrs)
+                var xPos = plot.minX + CGFloat((t - t0) / (t1 - t0)) * plot.width - size.width / 2
+                xPos = min(max(plot.minX, xPos), plot.maxX - size.width)
+                (label as NSString).draw(at: NSPoint(x: xPos, y: plot.maxY + 6), withAttributes: tickAttrs)
+            }
         }
 
         // ---- 阈值线（两种模式共用） ----
@@ -198,7 +230,8 @@ final class ChartView: NSView {
         }
 
         // 记住这次绘制的坐标映射，鼠标移动时按它找最近点
-        layout = Layout(plot: plot, t0: t0, t1: t1, yMin: yMin, yMax: yMax, pts: pts)
+        layout = Layout(plot: plot, t0: t0, t1: t1, yMin: yMin, yMax: yMax, pts: pts,
+                        pointXs: pts.map { x($0) })
 
         // 离屏自查用：BALANCEBAR_HOVER_INDEX=n 强制把第 n 个点当作悬停目标
         if hoveredIndex == nil, let forced = ProcessInfo.processInfo.environment["BALANCEBAR_HOVER_INDEX"],
@@ -215,7 +248,7 @@ final class ChartView: NSView {
         guard let layout, let index = hoveredIndex, layout.pts.indices.contains(index) else { return }
         let point = layout.pts[index]
         let plot = layout.plot
-        let xPos = plot.minX + CGFloat((point.t - layout.t0) / (layout.t1 - layout.t0)) * plot.width
+        let xPos = layout.pointXs[index]
         let yPos = plot.maxY - CGFloat((point.v - layout.yMin) / (layout.yMax - layout.yMin)) * plot.height
 
         // 竖向参考线
@@ -259,17 +292,15 @@ final class ChartView: NSView {
         let stampSize = (stamp as NSString).size(withAttributes: dimAttrs)
         let tag = point.recharge ? "充值后" : ""
         let tagSize = (tag as NSString).size(withAttributes: rechargeAttr)
-        // 天级模式再补一行"采样 HH:mm"，以及"采晚"提示
+        // 天级模式再补一行"采样 HH:mm"：这一天的值是什么时候读到的。
+        // 早采晚采都不影响口径（08:00 前后采到的都是同一天的结算值），所以不做额外提示。
         var notes: [String] = []
-        let late = dailyMode && isLateSample(point.t)
         if dailyMode {
             notes.append("采样 " + clockFormatter.string(from: Date(timeIntervalSince1970: point.t)))
-            if late { notes.append("采样偏晚") }
         }
         let noteAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 9),
-            .foregroundColor: late && notes.count > 1
-                ? NSColor(srgbRed: 0.796, green: 0.835, blue: 0.882, alpha: 1) : Theme.dim
+            .foregroundColor: Theme.dim
         ]
         let noteWidths = notes.map { ($0 as NSString).size(withAttributes: noteAttrs).width }
         let boxW = max(moneySize.width,
@@ -328,9 +359,8 @@ final class ChartView: NSView {
         }
         var best = 0
         var bestDistance = CGFloat.greatestFiniteMagnitude
-        for (index, point) in layout.pts.enumerated() {
-            let xPos = plot.minX + CGFloat((point.t - layout.t0) / (layout.t1 - layout.t0)) * plot.width
-            let distance = abs(xPos - location.x)
+        for (index, _) in layout.pts.enumerated() where layout.pointXs.indices.contains(index) {
+            let distance = abs(layout.pointXs[index] - location.x)
             if distance < bestDistance { bestDistance = distance; best = index }
         }
         if hoveredIndex != best {
@@ -354,88 +384,58 @@ final class ChartView: NSView {
 
     // MARK: - 每日曲线：一天一个点，只连线，不铺面积
 
-    private func drawDaily(_ pts: [Pt], x: (TimeInterval) -> CGFloat, y: (Double) -> CGFloat, plot: NSRect) {
-        let gapLimit: TimeInterval = 36 * 3600       // 缺一天以上才断开
-        var segments: [[Pt]] = []
-        var current: [Pt] = [pts[0]]
-        for index in 1..<pts.count {
-            if pts[index].t - pts[index - 1].t > gapLimit {
-                segments.append(current)
-                current = [pts[index]]
-            } else {
-                current.append(pts[index])
-            }
-        }
-        segments.append(current)
+    /// 每日曲线：横轴一天一格、等宽；一天一个点，直接连成一条折线。
+    /// 相邻两点的差额就是"这两天之间"的全部扣费，所以中间哪怕漏采也照连，不画断点。
+    private func drawDaily(_ pts: [Pt], x: (Pt) -> CGFloat, y: (Double) -> CGFloat, plot: NSRect) {
+        let settled = pts.filter { !$0.recharge }
 
-        // 实线：相邻两天直接连起来
-        for segment in segments where segment.count > 1 {
+        if settled.count >= 2 {
             let stroke = NSBezierPath()
-            stroke.move(to: NSPoint(x: x(segment[0].t), y: y(segment[0].v)))
-            for point in segment.dropFirst() {
-                stroke.line(to: NSPoint(x: x(point.t), y: y(point.v)))
+            stroke.move(to: NSPoint(x: x(settled[0]), y: y(settled[0].v)))
+            for point in settled.dropFirst() {
+                stroke.line(to: NSPoint(x: x(point), y: y(point.v)))
             }
             Theme.accent.setStroke()
             stroke.lineWidth = 1.6
             stroke.stroke()
         }
 
-        // 缺采样的日子：冷色虚线接力，不假装有数据
-        let bridge = NSBezierPath()
-        var hasBridge = false
-        for index in 1..<segments.count {
-            guard let from = segments[index - 1].last, let to = segments[index].first else { continue }
-            bridge.move(to: NSPoint(x: x(from.t), y: y(from.v)))
-            bridge.line(to: NSPoint(x: x(to.t), y: y(to.v)))
-            hasBridge = true
+        // 充值点：同一天里再补一个琥珀色点，用细虚线连到当天结算值，形成向上的台阶
+        let stepLine = NSBezierPath()
+        let pattern: [CGFloat] = [3, 3]
+        stepLine.setLineDash(pattern, count: pattern.count, phase: 0)
+        for recharge in pts where recharge.recharge {
+            guard let base = settled.first(where: { $0.day == recharge.day }) else { continue }
+            stepLine.move(to: NSPoint(x: x(base), y: y(base.v)))
+            stepLine.line(to: NSPoint(x: x(recharge), y: y(recharge.v)))
         }
-        if hasBridge {
-            let pattern: [CGFloat] = [5, 4]
-            bridge.setLineDash(pattern, count: pattern.count, phase: 0)
-            NSColor(srgbRed: 0.46, green: 0.60, blue: 0.76, alpha: 0.85).setStroke()
-            bridge.lineWidth = 1.2
-            bridge.stroke()
-        }
+        Theme.warn.withAlphaComponent(0.45).setStroke()
+        stepLine.lineWidth = 1.2
+        stepLine.stroke()
 
-        // 点：结算点小圆，充值点琥珀色大一号（充值当天会有向上的台阶）
         for point in pts {
-            let center = NSPoint(x: x(point.t), y: y(point.v))
+            let center = NSPoint(x: x(point), y: y(point.v))
             if point.recharge {
-                let dot = NSBezierPath(ovalIn: NSRect(x: center.x - 4.2, y: center.y - 4.2,
-                                                      width: 8.4, height: 8.4))
+                let dot = NSBezierPath(ovalIn: NSRect(x: center.x - 4.0, y: center.y - 4.0,
+                                                      width: 8.0, height: 8.0))
                 Theme.warn.setFill()
                 dot.fill()
                 Theme.bg.withAlphaComponent(0.85).setStroke()
                 dot.lineWidth = 1.2
                 dot.stroke()
-            } else if isLateSample(point.t) {
-                // 采样已进入计费窗口：空心环表示"这个值可能只含当天的部分扣费"
-                let ring = NSBezierPath(ovalIn: NSRect(x: center.x - 3.0, y: center.y - 3.0,
-                                                       width: 6.0, height: 6.0))
-                NSColor(srgbRed: 0.796, green: 0.835, blue: 0.882, alpha: 0.9).setStroke()
-                ring.lineWidth = 1.5
-                ring.stroke()
             } else {
-                let dot = NSBezierPath(ovalIn: NSRect(x: center.x - 2.6, y: center.y - 2.6,
-                                                      width: 5.2, height: 5.2))
-                (point.v < threshold ? Theme.bad : Theme.accent).withAlphaComponent(0.85).setFill()
+                let radius: CGFloat = point.t == settled.last?.t ? 3.2 : 2.4
+                let dot = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius,
+                                                      width: radius * 2, height: radius * 2))
+                (point.v < threshold ? Theme.bad : Theme.accent).withAlphaComponent(0.9).setFill()
                 dot.fill()
             }
-        }
-
-        // 最新点强调
-        if let last = pts.last {
-            let center = NSPoint(x: x(last.t), y: y(last.v))
-            let dot = NSBezierPath(ovalIn: NSRect(x: center.x - 3.6, y: center.y - 3.6,
-                                                  width: 7.2, height: 7.2))
-            (last.v < threshold ? Theme.bad : Theme.accent).setFill()
-            dot.fill()
         }
     }
 
     // MARK: - 时间序列：面积 + 空档虚线（密集采样时用）
 
-    private func drawDense(_ pts: [Pt], x: (TimeInterval) -> CGFloat, y: (Double) -> CGFloat, plot: NSRect) {
+    private func drawDense(_ pts: [Pt], x: (Pt) -> CGFloat, y: (Double) -> CGFloat, plot: NSRect) {
         let gapLimit = TimeInterval(max(95 * 60, intervalMinutes * 60 * 5 / 2))
         var segments: [[Pt]] = []
         var current: [Pt] = [pts[0]]
@@ -451,20 +451,20 @@ final class ChartView: NSView {
 
         for segment in segments where segment.count > 1 {
             let area = NSBezierPath()
-            area.move(to: NSPoint(x: x(segment[0].t), y: y(segment[0].v)))
+            area.move(to: NSPoint(x: x(segment[0]), y: y(segment[0].v)))
             for point in segment.dropFirst() {
-                area.line(to: NSPoint(x: x(point.t), y: y(point.v)))
+                area.line(to: NSPoint(x: x(point), y: y(point.v)))
             }
-            area.line(to: NSPoint(x: x(segment.last!.t), y: plot.maxY))
-            area.line(to: NSPoint(x: x(segment[0].t), y: plot.maxY))
+            area.line(to: NSPoint(x: x(segment.last!), y: plot.maxY))
+            area.line(to: NSPoint(x: x(segment[0]), y: plot.maxY))
             area.close()
             Theme.accent.withAlphaComponent(0.10).setFill()
             area.fill()
 
             let stroke = NSBezierPath()
-            stroke.move(to: NSPoint(x: x(segment[0].t), y: y(segment[0].v)))
+            stroke.move(to: NSPoint(x: x(segment[0]), y: y(segment[0].v)))
             for point in segment.dropFirst() {
-                stroke.line(to: NSPoint(x: x(point.t), y: y(point.v)))
+                stroke.line(to: NSPoint(x: x(point), y: y(point.v)))
             }
             Theme.accent.setStroke()
             stroke.lineWidth = 1.6
@@ -476,7 +476,7 @@ final class ChartView: NSView {
         var hasBridge = false
         for index in 1..<segments.count {
             guard let from = segments[index - 1].last, let to = segments[index].first else { continue }
-            let x0 = x(from.t), x1 = x(to.t)
+            let x0 = x(from), x1 = x(to)
             if x1 > x0 {
                 NSColor(srgbRed: 0.46, green: 0.60, blue: 0.76, alpha: 0.06).setFill()
                 NSRect(x: x0, y: plot.minY, width: x1 - x0, height: plot.height).fill()
@@ -495,7 +495,7 @@ final class ChartView: NSView {
 
         // 最新点
         if let last = pts.last {
-            let center = NSPoint(x: x(last.t), y: y(last.v))
+            let center = NSPoint(x: x(last), y: y(last.v))
             let dot = NSBezierPath(ovalIn: NSRect(x: center.x - 3.4, y: center.y - 3.4,
                                                   width: 6.8, height: 6.8))
             (last.v < threshold ? Theme.bad : Theme.accent).setFill()

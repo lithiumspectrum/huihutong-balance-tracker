@@ -251,71 +251,71 @@ function balanceDayOf(ts){
   return new Date(ts - shift);
 }
 
-// 这条样本是不是"采晚了"——落在计费窗口内或之后，值里可能含当天的部分扣费
-function isLateSample(ts){
-  const d = new Date(ts);
-  const minutes = d.getHours() * 60 + d.getMinutes();
-  return minutes >= (BOUNDARY_MS / 60000);
+// 本地日历日的序号：横轴"一天一格、等宽"要用它当坐标
+function dayNumOf(ts){
+  const d = balanceDayOf(ts);
+  return Math.round(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000);
 }
+// 反过来：序号 → 日期（只用来生成"11/29"这种刻度文字）
+function dateOfDayNum(n){ return new Date(n * 86400000); }
 
 function visiblePoints(){
-  const cutoff = win === "all" ? -Infinity : Date.now() - WINDOWS[win];
   if(DAILY){
-    // 每天一个点（取该"余额日"内最晚的一条样本），充值当天多一个充值点
+    // 每天一个点（取该"余额日"内最晚的一条样本），充值当天多一个充值点。
+    // 按"余额所属日"过滤，而不是按采样的真实时刻——否则 08:00 前采的点会被
+    // 当成"还没到这一天"而漏掉。
+    const today = dayNumOf(Date.now());
+    const span = WINDOWS[win] === Infinity ? Infinity : Math.round(WINDOWS[win] / 86400000);
+    const cutoffDay = span === Infinity ? -Infinity : today - (span - 1);
     return (STATE.daily_points || [])
-      .map(p => ({t: p[0] * 1000, b: p[1], kind: p[2]}))
-      .filter(p => p.t >= cutoff);
+      .map(p => ({t: p[0] * 1000, b: p[1], kind: p[2], day: dayNumOf(p[0] * 1000)}))
+      .filter(p => p.day >= cutoffDay);
   }
-  return STATE.samples.map(p => ({t: p[0] * 1000, b: p[1]})).filter(p => p.t >= cutoff);
+  const cutoff = win === "all" ? -Infinity : Date.now() - WINDOWS[win];
+  return STATE.samples.map(p => ({t: p[0] * 1000, b: p[1], kind: null, day: null}))
+    .filter(p => p.t >= cutoff);
 }
 
-// 每日曲线：一天一个点，直接连成折线；充值点用琥珀色单独标出来。
-// 没有面积填充——点这么稀，铺面积只会让人误以为"这一天的余额是连续变化的"。
+// 每日曲线：横轴一天一格、等宽；一天一个点，直接连成折线（不设断点）。
+// 相邻两点的差额就是"这两天之间"的全部扣费，所以中间哪怕漏采也照连。
+// 没有面积填充——点这么稀，铺面积只会让人误以为"余额是连续变化的"。
 function drawDaily(pts){
-  const {X, Y, pad, W, H} = geom;
-  const gapLimit = 36 * 3600 * 1000;      // 缺一天以上才断开
-  const segs = [];
-  let cur = [pts[0]];
-  for(let i = 1; i < pts.length; i++){
-    if(pts[i].t - pts[i-1].t > gapLimit){ segs.push(cur); cur = [pts[i]]; }
-    else cur.push(pts[i]);
-  }
-  segs.push(cur);
+  const {XP: X, Y, pad, H, slotW} = geom;
+  const settled = pts.filter(p => p.kind !== "recharge");
 
-  for(const seg of segs){
-    if(seg.length < 2) continue;
+  if(settled.length >= 2){
     ctx.strokeStyle = "#2dd4bf";
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    ctx.moveTo(X(seg[0].t), Y(seg[0].b));
-    for(const p of seg) ctx.lineTo(X(p.t), Y(p.b));
+    ctx.moveTo(X(settled[0]), Y(settled[0].b));
+    for(let i = 1; i < settled.length; i++) ctx.lineTo(X(settled[i]), Y(settled[i].b));
     ctx.stroke();
   }
+
+  // 充值点：同一天里再补一个琥珀色点，用细虚线连到当天结算值，形成向上的台阶
   ctx.save();
-  ctx.setLineDash([6, 5]);
-  ctx.strokeStyle = "rgba(122,160,200,.78)";
-  ctx.lineWidth = 1.4;
-  for(let i = 1; i < segs.length; i++){
-    const from = segs[i-1][segs[i-1].length-1], to = segs[i][0];
+  ctx.setLineDash([3, 3]);
+  ctx.strokeStyle = "rgba(245,166,35,.45)";
+  ctx.lineWidth = 1.2;
+  for(const r of pts){
+    if(r.kind !== "recharge") continue;
+    const base = settled.find(p => p.day === r.day);
+    if(!base) continue;
     ctx.beginPath();
-    ctx.moveTo(X(from.t), Y(from.b));
-    ctx.lineTo(X(to.t), Y(to.b));
+    ctx.moveTo(X(base), Y(base.b));
+    ctx.lineTo(X(r), Y(r.b));
     ctx.stroke();
   }
   ctx.restore();
 
   for(const p of pts){
-    const x = X(p.t), y = Y(p.b);
+    const x = X(p), y = Y(p.b);
     if(p.kind === "recharge"){
-      ctx.beginPath(); ctx.arc(x, y, 4.6, 0, Math.PI * 2);
+      ctx.beginPath(); ctx.arc(x, y, 4.4, 0, Math.PI * 2);
       ctx.fillStyle = "#f5a623"; ctx.fill();
       ctx.strokeStyle = "rgba(14,17,22,.9)"; ctx.lineWidth = 1.4; ctx.stroke();
-    } else if(isLateSample(p.t)){
-      // 采样时间已经进了当天计费窗口：这个值可能只含当天的部分扣费，用空心环区分
-      ctx.beginPath(); ctx.arc(x, y, 3.0, 0, Math.PI * 2);
-      ctx.strokeStyle = "rgba(203,213,225,.9)"; ctx.lineWidth = 1.6; ctx.stroke();
     } else {
-      ctx.beginPath(); ctx.arc(x, y, 2.8, 0, Math.PI * 2);
+      ctx.beginPath(); ctx.arc(x, y, p === settled[settled.length - 1] ? 3.6 : 2.8, 0, Math.PI * 2);
       ctx.fillStyle = p.b < STATE.threshold ? "rgba(239,83,80,.9)" : "rgba(45,212,191,.85)";
       ctx.fill();
     }
@@ -374,8 +374,18 @@ function draw(){
   bMin -= bPad; bMax += bPad;
 
   const X = (t) => pad.l + (t - t0) / (t1 - t0) * W;
+  // 每日模式另有一套横轴：一天一格、宽度相等（不按真实时间比例，
+  // 否则 08:00 前采的点会被挤到前一天的格子边缘上，看起来"偏了"）。
+  let d0 = 0, d1 = 0, slotW = 0, XP = null;
+  if(DAILY){
+    const days = pts.map(p => p.day);
+    d0 = Math.min.apply(null, days);
+    d1 = Math.max.apply(null, days);
+    slotW = W / Math.max(1, d1 - d0 + 1);
+    XP = (p) => pad.l + (p.day - d0 + 0.5 + (p.kind === "recharge" ? 0.22 : 0)) * slotW;
+  }
   const Y = (b) => pad.t + H - (b - bMin) / (bMax - bMin) * H;
-  geom = {X, Y, t0, t1, pad, W, H, pts};
+  geom = {X, XP, Y, t0, t1, d0, d1, slotW, pad, W, H, pts};
 
   // 网格 + 纵轴刻度
   ctx.strokeStyle = "rgba(36,44,55,.7)";
@@ -397,16 +407,28 @@ function draw(){
   // 横轴刻度
   ctx.textAlign = "center";
   ctx.textBaseline = "top";
-  const xt = 4;
-  for(let i = 0; i <= xt; i++){
-    const t = t0 + (t1 - t0) * i / xt;
-    const d = DAILY ? balanceDayOf(t) : new Date(t);
-    const label = DAILY
-      ? (d.getMonth() + 1) + "/" + d.getDate()
-      : ((win === "24h")
-         ? String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0")
-         : (d.getMonth() + 1) + "/" + d.getDate() + " " + String(d.getHours()).padStart(2, "0") + ":00");
-    ctx.fillText(label, Math.min(Math.max(X(t), pad.l + 12), pad.l + W - 12), pad.t + H + 10);
+  if(DAILY){
+    // 一格一天，刻度按格抽（最多 6 个），首尾两天一定有标签
+    const n = d1 - d0 + 1;
+    // 按固定步长抽标签（而不是按比例取整），天数少时一天不落，天数多时也不跳格
+    const maxLabels = Math.max(2, Math.min(8, Math.floor(W / 78) + 1));
+    const stepDays = Math.max(1, Math.ceil((n - 1) / (maxLabels - 1)));
+    for(let day = d0; day <= d1; day += stepDays){
+      const d = dateOfDayNum(day);
+      const label = (d.getUTCMonth() + 1) + "/" + d.getUTCDate();
+      const x = pad.l + (day - d0 + 0.5) * slotW;
+      ctx.fillText(label, Math.min(Math.max(x, pad.l + 14), pad.l + W - 14), pad.t + H + 10);
+    }
+  } else {
+    const xt = 4;
+    for(let i = 0; i <= xt; i++){
+      const t = t0 + (t1 - t0) * i / xt;
+      const d = new Date(t);
+      const label = (win === "24h")
+        ? String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0")
+        : (d.getMonth() + 1) + "/" + d.getDate() + " " + String(d.getHours()).padStart(2, "0") + ":00";
+      ctx.fillText(label, Math.min(Math.max(X(t), pad.l + 12), pad.l + W - 12), pad.t + H + 10);
+    }
   }
 
   // 阈值线
@@ -418,7 +440,7 @@ function draw(){
   ctx.restore();
   ctx.fillStyle = "rgba(245,166,35,.85)";
   ctx.textAlign = "right"; ctx.textBaseline = "bottom";
-  ctx.fillText("阈值 " + fmtMoney(STATE.threshold), pad.l + W - 2, thY - 3);
+  ctx.fillText("阈值 " + fmtMoney(STATE.threshold), pad.l + W - 2, thY - 9);
 
   if(DAILY){ drawDaily(pts); return; }
 
@@ -513,15 +535,16 @@ canvas.addEventListener("mousemove", (ev) => {
   if(!geom) return;
   const rect = canvas.getBoundingClientRect();
   const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
-  const {X, Y, pad, W, pts} = geom;
+  const {X, XP, Y, pad, W, pts} = geom;
   if(mx < pad.l || mx > pad.l + W){ tip.style.opacity = 0; return; }
 
-  const t = geom.t0 + (mx - pad.l) / W * (geom.t1 - geom.t0);
+  // 按横坐标距离找最近的点：每日模式用"格子里的 x"，时间模式用时间轴上的 x
+  const px = (p) => DAILY ? XP(p) : X(p.t);
   let best = pts[0], dist = Infinity;
-  for(const p of pts){ const d = Math.abs(p.t - t); if(d < dist){ dist = d; best = p; } }
+  for(const p of pts){ const d = Math.abs(px(p) - mx); if(d < dist){ dist = d; best = p; } }
 
   draw();
-  const bx = X(best.t), by = Y(best.b);
+  const bx = px(best), by = Y(best.b);
   ctx.save();
   ctx.setLineDash([3, 3]);
   ctx.strokeStyle = "rgba(230,237,243,.35)";
@@ -538,11 +561,9 @@ canvas.addEventListener("mousemove", (ev) => {
   const balDayText = (balDay.getMonth()+1) + "-" + String(balDay.getDate()).padStart(2,"0");
   let extra = "";
   if(DAILY){
+    // 只说清两件事：这个值代表哪一天、是什么时候采到的。早采晚采都不影响口径
     extra = '<br><span style="opacity:.72">' + balDayText + ' 结算后</span>' +
             '<br><span style="opacity:.55">采样 ' + stamp + '</span>';
-    if(isLateSample(best.t)){
-      extra += '<br><span style="color:#cbd5e1">采样偏晚，可能含当天部分扣费</span>';
-    }
   } else {
     extra = '<br><span style="opacity:.72">' + stamp + '</span>';
   }
@@ -576,8 +597,7 @@ if(DAILY){
   el("legend").innerHTML =
     '<span><i class="solid"></i>每日余额（结算后）</span>' +
     '<span><i style="width:11px;height:11px;border-radius:6px;background:#f5a623;border-top:0;margin-right:6px;"></i>充值后余额</span>' +
-    '<span><i class="dashed"></i>缺采样，按前后余额直线连接</span>' +
-    '<span><i style="width:10px;height:10px;border-radius:6px;border:1.6px solid #cbd5e1;margin-right:6px;background:none;"></i>采样偏晚</span>';
+    '<span>一天一格 · 等宽</span>';
 }
 
 renderHeader();
