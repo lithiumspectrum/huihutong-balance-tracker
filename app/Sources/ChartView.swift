@@ -77,6 +77,8 @@ final class ChartView: NSView {
         let v: Double
         let recharge: Bool
         let day: Int
+        /// 充值点专用：充值前的余额
+        let from: Double?
     }
 
     /// 上一次绘制算出的坐标映射，供鼠标悬停命中最近点用
@@ -101,10 +103,10 @@ final class ChartView: NSView {
         let pts: [Pt] = dailyMode
             ? dailyPoints.map {
                 Pt(t: $0.date.timeIntervalSince1970, v: $0.value, recharge: $0.isRecharge,
-                   day: dayIndex($0.date.timeIntervalSince1970))
+                   day: dayIndex($0.date.timeIntervalSince1970), from: $0.from)
             }
             : samples.map {
-                Pt(t: $0.date.timeIntervalSince1970, v: $0.value, recharge: false, day: 0)
+                Pt(t: $0.date.timeIntervalSince1970, v: $0.value, recharge: false, day: 0, from: nil)
             }
 
         guard pts.count >= 2 else {
@@ -271,7 +273,7 @@ final class ChartView: NSView {
         formatter.dateFormat = dailyMode ? "MM-dd" : "MM-dd HH:mm"
         let money = "¥" + String(format: "%.2f", point.v)
         let stampDate = dailyMode ? balanceDay(of: point.t) : Date(timeIntervalSince1970: point.t)
-        let stamp = formatter.string(from: stampDate)
+        var stamp = formatter.string(from: stampDate)
         // 采样时刻单独一行：让"这是哪天的余额"和"什么时候采的"分得清
         let clockFormatter = DateFormatter()
         clockFormatter.locale = Locale(identifier: "zh_CN")
@@ -290,13 +292,29 @@ final class ChartView: NSView {
         ]
         let moneySize = (money as NSString).size(withAttributes: moneyAttrs)
         let stampSize = (stamp as NSString).size(withAttributes: dimAttrs)
-        let tag = point.recharge ? "充值后" : ""
+        // 天级模式：充值的日子有两个点，标签改说"充值前 / 充值后 / 结算后"，不再另加 tag
+        var dailyRole = ""
+        if dailyMode {
+            if point.recharge {
+                dailyRole = "充值后"
+            } else if layout.pts.contains(where: { $0.recharge && $0.day == point.day }) {
+                dailyRole = "充值前"
+            } else {
+                dailyRole = "结算后"
+            }
+            stamp += " " + dailyRole
+        }
+        let tag = (point.recharge && !dailyMode) ? "充值后" : ""
         let tagSize = (tag as NSString).size(withAttributes: rechargeAttr)
         // 天级模式再补一行"采样 HH:mm"：这一天的值是什么时候读到的。
         // 早采晚采都不影响口径（08:00 前后采到的都是同一天的结算值），所以不做额外提示。
         var notes: [String] = []
         if dailyMode {
             notes.append("采样 " + clockFormatter.string(from: Date(timeIntervalSince1970: point.t)))
+            if point.recharge, let from = point.from {
+                notes.append("充前 ¥" + String(format: "%.2f", from)
+                             + " → +" + String(format: "%.2f", point.v - from))
+            }
         }
         let noteAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 9),
@@ -385,34 +403,27 @@ final class ChartView: NSView {
     // MARK: - 每日曲线：一天一个点，只连线，不铺面积
 
     /// 每日曲线：横轴一天一格、等宽；一天一个点，直接连成一条折线。
-    /// 相邻两点的差额就是"这两天之间"的全部扣费，所以中间哪怕漏采也照连，不画断点。
+    /// 充值当天是两个点：先在同一高度横移到充值那一列，再竖直跳上去，
+    /// 这样"充了多少"一眼可见；充值后的值再连到下一天。
     private func drawDaily(_ pts: [Pt], x: (Pt) -> CGFloat, y: (Double) -> CGFloat, plot: NSRect) {
-        let settled = pts.filter { !$0.recharge }
-
-        if settled.count >= 2 {
-            let stroke = NSBezierPath()
-            stroke.move(to: NSPoint(x: x(settled[0]), y: y(settled[0].v)))
-            for point in settled.dropFirst() {
-                stroke.line(to: NSPoint(x: x(point), y: y(point.v)))
+        var path: [NSPoint] = []
+        for (index, point) in pts.enumerated() {
+            if index > 0, point.recharge, pts[index - 1].day == point.day {
+                path.append(NSPoint(x: x(point), y: y(pts[index - 1].v)))
             }
+            path.append(NSPoint(x: x(point), y: y(point.v)))
+        }
+
+        if path.count >= 2 {
+            let stroke = NSBezierPath()
+            stroke.move(to: path[0])
+            for point in path.dropFirst() { stroke.line(to: point) }
             Theme.accent.setStroke()
             stroke.lineWidth = 1.6
             stroke.stroke()
         }
 
-        // 充值点：同一天里再补一个琥珀色点，用细虚线连到当天结算值，形成向上的台阶
-        let stepLine = NSBezierPath()
-        let pattern: [CGFloat] = [3, 3]
-        stepLine.setLineDash(pattern, count: pattern.count, phase: 0)
-        for recharge in pts where recharge.recharge {
-            guard let base = settled.first(where: { $0.day == recharge.day }) else { continue }
-            stepLine.move(to: NSPoint(x: x(base), y: y(base.v)))
-            stepLine.line(to: NSPoint(x: x(recharge), y: y(recharge.v)))
-        }
-        Theme.warn.withAlphaComponent(0.45).setStroke()
-        stepLine.lineWidth = 1.2
-        stepLine.stroke()
-
+        let lastDay = pts.last { !$0.recharge }
         for point in pts {
             let center = NSPoint(x: x(point), y: y(point.v))
             if point.recharge {
@@ -424,7 +435,7 @@ final class ChartView: NSView {
                 dot.lineWidth = 1.2
                 dot.stroke()
             } else {
-                let radius: CGFloat = point.t == settled.last?.t ? 3.2 : 2.4
+                let radius: CGFloat = (lastDay.map { $0.t == point.t } ?? false) ? 3.2 : 2.4
                 let dot = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius,
                                                       width: radius * 2, height: radius * 2))
                 (point.v < threshold ? Theme.bad : Theme.accent).withAlphaComponent(0.9).setFill()

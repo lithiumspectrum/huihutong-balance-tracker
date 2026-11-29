@@ -17,6 +17,8 @@ struct DailyPoint {
     let date: Date
     let value: Double
     let isRecharge: Bool
+    /// 充值点专用：充值前的余额（用来画那一跳的起点）
+    var from: Double? = nil
 }
 
 struct ChangeItem {
@@ -242,22 +244,40 @@ final class BalanceStore {
         let offset = boundaryOffset(dayBoundary)
         let calendar = Calendar.current
 
+        func balanceDay(of date: Date) -> Date {
+            calendar.startOfDay(for: date.addingTimeInterval(-offset))
+        }
+
+        // 先找充值：余额比上一条高就是充值了；记下"充值后"和"充值前"
+        var recharges: [Date: (date: Date, after: Double, before: Double)] = [:]
+        if samples.count > 1 {
+            for index in 1..<samples.count where samples[index].value - samples[index - 1].value > 0.005 {
+                recharges[balanceDay(of: samples[index].date)] =
+                    (samples[index].date, samples[index].value, samples[index - 1].value)
+            }
+        }
+
         var buckets: [Date: [(Date, Double)]] = [:]
         for sample in samples {
-            let day = calendar.startOfDay(for: sample.date.addingTimeInterval(-offset))
-            buckets[day, default: []].append((sample.date, sample.value))
+            buckets[balanceDay(of: sample.date), default: []].append((sample.date, sample.value))
         }
 
         var points: [DailyPoint] = []
-        for (_, items) in buckets {
-            let rep = items.max { $0.0 < $1.0 }!
-            points.append(DailyPoint(date: rep.0, value: rep.1, isRecharge: false))
-        }
-        if samples.count > 1 {
-            for index in 1..<samples.count where samples[index].value - samples[index - 1].value > 0.005 {
-                points.append(DailyPoint(date: samples[index].date, value: samples[index].value, isRecharge: true))
+        for (day, items) in buckets {
+            if let recharge = recharges[day] {
+                // 充值当天特殊：这一天的余额被打断成两段，给两个点，
+                // 充值前那一段的最后一笔 + 充值后，否则跳升会被抹平
+                let before = items.filter { $0.0 < recharge.date }
+                let rep = before.max { $0.0 < $1.0 } ?? items.min { $0.0 < $1.0 }!
+                points.append(DailyPoint(date: rep.0, value: rep.1, isRecharge: false))
+                points.append(DailyPoint(date: recharge.date, value: recharge.after,
+                                         isRecharge: true, from: recharge.before))
+            } else {
+                let rep = items.max { $0.0 < $1.0 }!
+                points.append(DailyPoint(date: rep.0, value: rep.1, isRecharge: false))
             }
         }
+
         points.sort { $0.date < $1.date }
         var merged: [DailyPoint] = []
         for point in points {

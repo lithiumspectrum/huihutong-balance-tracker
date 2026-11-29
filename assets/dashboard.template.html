@@ -268,7 +268,7 @@ function visiblePoints(){
     const span = WINDOWS[win] === Infinity ? Infinity : Math.round(WINDOWS[win] / 86400000);
     const cutoffDay = span === Infinity ? -Infinity : today - (span - 1);
     return (STATE.daily_points || [])
-      .map(p => ({t: p[0] * 1000, b: p[1], kind: p[2], day: dayNumOf(p[0] * 1000)}))
+      .map(p => ({t: p[0] * 1000, b: p[1], kind: p[2], from: p[3], day: dayNumOf(p[0] * 1000)}))
       .filter(p => p.day >= cutoffDay);
   }
   const cutoff = win === "all" ? -Infinity : Date.now() - WINDOWS[win];
@@ -277,37 +277,30 @@ function visiblePoints(){
 }
 
 // 每日曲线：横轴一天一格、等宽；一天一个点，直接连成折线（不设断点）。
-// 相邻两点的差额就是"这两天之间"的全部扣费，所以中间哪怕漏采也照连。
-// 没有面积填充——点这么稀，铺面积只会让人误以为"余额是连续变化的"。
+// 充值当天是两个点：充值前的余额 → 横着走一格 → 竖直跳上去（充值后），
+// 这样 50 元的跳升一眼可见；充值后的值再连到下一天。
 function drawDaily(pts){
-  const {XP: X, Y, pad, H, slotW} = geom;
-  const settled = pts.filter(p => p.kind !== "recharge");
+  const {XP: X, Y, pad, H} = geom;
+  const path = [];
+  for(let i = 0; i < pts.length; i++){
+    const p = pts[i], prev = pts[i - 1];
+    if(prev && p.kind === "recharge" && prev.day === p.day){
+      // 阶梯：先在同一高度横移到充值点那一列，再竖起来
+      path.push([X(p), Y(prev.b)]);
+    }
+    path.push([X(p), Y(p.b)]);
+  }
 
-  if(settled.length >= 2){
+  if(path.length >= 2){
     ctx.strokeStyle = "#2dd4bf";
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    ctx.moveTo(X(settled[0]), Y(settled[0].b));
-    for(let i = 1; i < settled.length; i++) ctx.lineTo(X(settled[i]), Y(settled[i].b));
+    ctx.moveTo(path[0][0], path[0][1]);
+    for(let i = 1; i < path.length; i++) ctx.lineTo(path[i][0], path[i][1]);
     ctx.stroke();
   }
 
-  // 充值点：同一天里再补一个琥珀色点，用细虚线连到当天结算值，形成向上的台阶
-  ctx.save();
-  ctx.setLineDash([3, 3]);
-  ctx.strokeStyle = "rgba(245,166,35,.45)";
-  ctx.lineWidth = 1.2;
-  for(const r of pts){
-    if(r.kind !== "recharge") continue;
-    const base = settled.find(p => p.day === r.day);
-    if(!base) continue;
-    ctx.beginPath();
-    ctx.moveTo(X(base), Y(base.b));
-    ctx.lineTo(X(r), Y(r.b));
-    ctx.stroke();
-  }
-  ctx.restore();
-
+  const lastDay = pts.filter(p => p.kind !== "recharge").pop();
   for(const p of pts){
     const x = X(p), y = Y(p.b);
     if(p.kind === "recharge"){
@@ -315,7 +308,8 @@ function drawDaily(pts){
       ctx.fillStyle = "#f5a623"; ctx.fill();
       ctx.strokeStyle = "rgba(14,17,22,.9)"; ctx.lineWidth = 1.4; ctx.stroke();
     } else {
-      ctx.beginPath(); ctx.arc(x, y, p === settled[settled.length - 1] ? 3.6 : 2.8, 0, Math.PI * 2);
+      const r = p === lastDay ? 3.6 : 2.8;
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
       ctx.fillStyle = p.b < STATE.threshold ? "rgba(239,83,80,.9)" : "rgba(45,212,191,.85)";
       ctx.fill();
     }
@@ -561,14 +555,20 @@ canvas.addEventListener("mousemove", (ev) => {
   const balDayText = (balDay.getMonth()+1) + "-" + String(balDay.getDate()).padStart(2,"0");
   let extra = "";
   if(DAILY){
-    // 只说清两件事：这个值代表哪一天、是什么时候采到的。早采晚采都不影响口径
-    extra = '<br><span style="opacity:.72">' + balDayText + ' 结算后</span>' +
+    // 充值的日子有两个点，标签要说清是充值前还是充值后
+    const hasRecharge = pts.some(q => q.kind === "recharge" && q.day === best.day);
+    const what = best.kind === "recharge" ? "充值后" : (hasRecharge ? "充值前" : "结算后");
+    extra = '<br><span style="opacity:.72">' + balDayText + " " + what + '</span>' +
             '<br><span style="opacity:.55">采样 ' + stamp + '</span>';
   } else {
     extra = '<br><span style="opacity:.72">' + stamp + '</span>';
   }
-  tip.innerHTML = '<span class="t">' + fmtMoney(best.b) + '</span>' + extra +
-                  (best.kind === "recharge" ? '<br><span style="color:#f5a623">充值后</span>' : "");
+  let rechargeNote = "";
+  if(best.kind === "recharge" && typeof best.from === "number"){
+    rechargeNote = '<br><span style="color:#f5a623">充前 ' + fmtMoney(best.from) +
+                   ' → +' + (best.b - best.from).toFixed(2) + '</span>';
+  }
+  tip.innerHTML = '<span class="t">' + fmtMoney(best.b) + '</span>' + extra + rechargeNote;
   tip.style.opacity = 1;
   const box = canvas.parentElement.getBoundingClientRect();
   let left = ev.clientX - box.left + 14;
@@ -596,7 +596,7 @@ if(DAILY){
   el("s2k").textContent = "最近一次结算消耗";
   el("legend").innerHTML =
     '<span><i class="solid"></i>每日余额（结算后）</span>' +
-    '<span><i style="width:11px;height:11px;border-radius:6px;background:#f5a623;border-top:0;margin-right:6px;"></i>充值后余额</span>' +
+    '<span><i style="width:11px;height:11px;border-radius:6px;background:#f5a623;border-top:0;margin-right:6px;"></i>充值：竖柱底端是充值前</span>' +
     '<span>一天一格 · 等宽</span>';
 }
 

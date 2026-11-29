@@ -570,14 +570,15 @@ def balance_day(ts: int, boundary: tuple):
 
 
 def daily_points(conn, cfg: dict) -> list:
-    """把采样序列压成"每天一个点 + 充值点"，供每日曲线使用。
+    """把采样序列压成"每天一个点 + 充值当天的两个点"，供每日曲线使用。
 
     规则：
-      - "一天"以计费窗口起点 day_boundary（默认 08:00）为界：边界之前的样本算前一天。
-        因此每天 06:00 采到的这条，代表的是"前一天结算完成之后"的余额；
-      - 每天一个点，取该天内**最晚**的一条样本（越晚越接近结算完成，漏采也不会取到半截值）；
-      - 某条样本余额比上一条高，就额外记一个充值点（通常来自 App 里的"立即采样"）。
-    这样点与点之间首尾相接：相邻两点的差额正好就是中间那一天的全部扣费。
+      - "一天"以计费窗口起点 day_boundary（默认 08:00）为界：边界之前的样本算前一天；
+      - 没有充值的日子取该天内**最晚**的一条样本（越晚越接近结算完成）；
+      - **充值当天特殊**：这一天的余额被充值打断成两段，所以给两个点——
+        充值前的余额（当天最后一笔充值之前的样本）+ 充值后的余额。
+        只给最后那条样本的话，充值前后的 50 元跳升就被抹平了。
+    这样点与点之间首尾相接：相邻两点的差额正好就是中间那一段的全部扣费。
     """
     boundary = day_boundary(cfg)
     rows = conn.execute("SELECT ts, balance FROM samples WHERE ok=1 ORDER BY ts").fetchall()
@@ -585,25 +586,34 @@ def daily_points(conn, cfg: dict) -> list:
     if not rows:
         return []
 
+    # 先找出充值：余额比上一条高，就是充值了（通常来自 App 里的"立即采样"）
+    recharges = {}
+    for i in range(1, len(rows)):
+        if rows[i][1] - rows[i - 1][1] > 0.005:
+            recharges[balance_day(rows[i][0], boundary)] = (
+                rows[i][0], rows[i][1], rows[i - 1][1])   # 时刻、充值后、充值前
+
     by_day = {}
     for ts, balance in rows:
         by_day.setdefault(balance_day(ts, boundary), []).append((ts, balance))
 
     points = []
-    for _day, items in sorted(by_day.items()):
-        rep = max(items, key=lambda it: it[0])
+    for day, items in sorted(by_day.items()):
+        recharge = recharges.get(day)
+        if recharge is None:
+            rep = max(items, key=lambda it: it[0])
+            points.append([rep[0], rep[1], "day"])
+            continue
+        # 充值当天：充值前那一段的最后一笔 + 充值后
+        before = [it for it in items if it[0] < recharge[0]]
+        rep = max(before, key=lambda it: it[0]) if before else min(items, key=lambda it: it[0])
         points.append([rep[0], rep[1], "day"])
-
-    # 充值点：相邻样本余额上升（含手动补采的那一笔）
-    for i in range(1, len(rows)):
-        if rows[i][1] - rows[i - 1][1] > 0.005:
-            points.append([rows[i][0], rows[i][1], "recharge"])
+        points.append([recharge[0], recharge[1], "recharge", recharge[2]])
 
     points.sort(key=lambda p: p[0])
     merged = []
     for point in points:
         if merged and point[0] == merged[-1][0]:
-            # 同一时刻既是当日代表点又是充值点：留充值点（信息更多）
             if point[2] == "recharge":
                 merged[-1] = point
             continue
