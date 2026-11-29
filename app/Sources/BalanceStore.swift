@@ -53,6 +53,7 @@ private struct ConfigFile: Decodable {
         let interval_minutes: Int?
         let mode: String?
         let daily_at: String?
+        let day_boundary: String?
     }
     let room: Room
     let alert: Alert
@@ -68,7 +69,9 @@ final class BalanceStore {
     private(set) var threshold: Double = 20
     private(set) var intervalMinutes = 60
     private(set) var dailyMode = true
-    private(set) var dailyAt = "12:00"
+    private(set) var dailyAt = "07:30"
+    /// 计费窗口起点：早于这个时刻采到的余额算前一天
+    private(set) var dayBoundary = "08:00"
     private(set) var samples: [BalanceSample] = []
     private(set) var dailyPoints: [DailyPoint] = []
     private(set) var changes: [ChangeItem] = []
@@ -166,7 +169,8 @@ final class BalanceStore {
             self.threshold = config.alert.threshold_yuan
             self.intervalMinutes = config.sampling?.interval_minutes ?? 60
             self.dailyMode = (config.sampling?.mode ?? "daily") == "daily"
-            self.dailyAt = config.sampling?.daily_at ?? "12:00"
+            self.dailyAt = config.sampling?.daily_at ?? "07:30"
+            self.dayBoundary = config.sampling?.day_boundary ?? "08:00"
         }
         self.samples = dbData.samples
         self.failures = dbData.failures
@@ -212,28 +216,41 @@ final class BalanceStore {
         used24h = usedDay
         daysLeft = avgDaily > 0 ? last.value / avgDaily : nil
         changes = Array(rows.suffix(6).reversed())
-        dailyPoints = Self.buildDailyPoints(samples: samples, dailyAt: dailyAt)
+        dailyPoints = Self.buildDailyPoints(samples: samples, dayBoundary: dayBoundary)
+    }
+
+    /// 计费边界的时刻偏移（把 "08:00" 变成当天 0 点起的秒数）
+    static func boundaryOffset(_ boundary: String) -> TimeInterval {
+        let parts = boundary.replacingOccurrences(of: "：", with: ":")
+            .split(separator: ":").compactMap { Int($0) }
+        let hour = parts.count > 0 ? parts[0] : 8
+        let minute = parts.count > 1 ? parts[1] : 0
+        return TimeInterval(hour * 3600 + minute * 60)
+    }
+
+    /// 余额所属日：把边界之前的时刻算作前一天（与 tracker.py: balance_day 同口径）
+    func balanceDay(of date: Date) -> Date {
+        let offset = Self.boundaryOffset(dayBoundary)
+        return Calendar.current.startOfDay(for: date.addingTimeInterval(-offset))
     }
 
     /// 与 tracker.py 的 daily_points 保持同一口径：
-    /// 每天取最接近 dailyAt 的那条样本；余额上升的那条样本额外记为"充值点"。
-    static func buildDailyPoints(samples: [BalanceSample], dailyAt: String) -> [DailyPoint] {
+    /// 以 dayBoundary 为界把样本归到"余额所属日"，每天取该组最晚的一条；
+    /// 余额上升的那条样本额外记为"充值点"。
+    static func buildDailyPoints(samples: [BalanceSample], dayBoundary: String) -> [DailyPoint] {
         guard !samples.isEmpty else { return [] }
+        let offset = boundaryOffset(dayBoundary)
         let calendar = Calendar.current
-        let parts = dailyAt.split(separator: ":").compactMap { Int($0) }
-        let hour = parts.count > 0 ? parts[0] : 12
-        let minute = parts.count > 1 ? parts[1] : 0
 
         var buckets: [Date: [(Date, Double)]] = [:]
         for sample in samples {
-            let day = calendar.startOfDay(for: sample.date)
+            let day = calendar.startOfDay(for: sample.date.addingTimeInterval(-offset))
             buckets[day, default: []].append((sample.date, sample.value))
         }
 
         var points: [DailyPoint] = []
-        for (day, items) in buckets {
-            guard let target = calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day) else { continue }
-            let rep = items.min { abs($0.0.timeIntervalSince(target)) < abs($1.0.timeIntervalSince(target)) }!
+        for (_, items) in buckets {
+            let rep = items.max { $0.0 < $1.0 }!
             points.append(DailyPoint(date: rep.0, value: rep.1, isRecharge: false))
         }
         if samples.count > 1 {

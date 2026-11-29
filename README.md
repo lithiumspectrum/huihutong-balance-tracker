@@ -1,6 +1,6 @@
 # 慧湖通宿舍水电余额监控（huihutong-balance-tracker）
 
-每天 12:00 抓一次宿舍水电余额（结算后的值），**长期存档**并按天画成曲线，余额低于阈值时给你推送提醒。
+每天 **07:30**（08:00 开始计费之前）抓一次宿舍水电余额，拿到的必然是**前一天已经结算完**的值；**长期存档**并按天画成曲线，余额低于阈值时给你推送提醒。
 
 - 上游接口与踩坑细节见 [`docs/API.md`](docs/API.md)（交接必读）
 - 程序结构与设计取舍见 [`docs/DESIGN.md`](docs/DESIGN.md)
@@ -19,7 +19,7 @@
 2. 首次打开若提示"无法验证开发者"：右键图标 → 打开（App 未做 Apple 公证，属正常提示）
 3. 启动后按向导选一个数据目录（空目录即可，App 会自动铺好 `tracker.py`、模板与配置骨架）
 4. 在"配置账号"里填小程序抓包得到的 openId / unionId，保存时会自动换 token、查房间号、验证余额
-5. 点"阈值 ¥xx"按钮 →"安装每日采样任务…"，即装好每天 12:00 的定时采样
+5. 点"阈值 ¥xx"按钮 →"安装每日采样任务…"，即装好每天 07:30 的定时采样
 
 **B. 从源码跑（开发者）**
 
@@ -27,7 +27,7 @@
 git clone git@github.com:lithiumspectrum/huihutong-balance-tracker.git
 cd huihutong-balance-tracker
 ./tracker.py setup            # 交互式：填 openid / unionid，自动查房间
-./scripts/install_launchd.sh  # 装每天 12:00 的定时任务
+./scripts/install_launchd.sh  # 装每天 07:30 的定时任务（08:00 计费前）
 ./app/build.sh --install      # 编译并安装菜单栏 App
 ```
 
@@ -39,7 +39,7 @@ cd huihutong-balance-tracker
 
 | 能力 | 实现 |
 |---|---|
-| 每日一次采样 | macOS `launchd` 定时任务（LaunchAgent）每天 12:00 跑一次 `fetch`；中午的值即当天结算后的余额。其余时间不请求，充值后手动点 App 的「立即采样」加一个充值点 |
+| 每日一次采样 | macOS `launchd` 定时任务（LaunchAgent）每天 07:30 跑一次 `fetch`。07:30 早于 08:00 的计费起点，所以这一笔一定属于**前一天**、且当天已经结算完毕。其余时间不请求，充值后手动点 App 的「立即采样」加一个充值点 |
 | 传输层重试 | 一次请求内部按 0/4/12 秒重试 3 次，DNS 失败或 TLS 被重置时自动消化；仍失败才记一条 |
 | 长期保存 | SQLite 主库 `data/balance.sqlite3` + 按月 CSV 镜像 `data/csv/balance-YYYY-MM.csv` |
 | 曲线 | `dashboard.html`，自包含 HTML + Canvas 手绘，双击即看，不联网不启动服务 |
@@ -94,7 +94,7 @@ cd app
 open /Applications/BalanceBar.app
 ```
 
-- **职责边界**：App 只读 `data/balance.sqlite3`（`import SQLite3`，只读打开），不写库、不负责采样；每天 12:00 的那次采样仍由 launchd 的 `io.github.lithiumspectrum.balance-tracker` 完成，两者共享同一份数据。
+- **职责边界**：App 只读 `data/balance.sqlite3`（`import SQLite3`，只读打开），不写库、不负责采样；每天 07:30 的那次采样仍由 launchd 的 `io.github.lithiumspectrum.balance-tracker` 完成，两者共享同一份数据。
 - **界面**：`¥149.43` 大字余额、状态胶囊（余额充足 / 余额偏低 / 鉴权失败 / 无数据）、日均消耗 · 近 24 小时 · 预计可用三宫格、`NSBezierPath` 手绘曲线（7 天 / 30 天 / 90 天 / 全部，每天一个点、充值点为琥珀色，含阈值虚线）、最近变动列表。
 - **交互**：曲线支持鼠标悬停，显示该点的金额与日期（充值点标注「充值后」），与网页版一致；`立即采样` 内部调 `tracker.py fetch`；`阈值 ¥20` 弹对话框改阈值（写回 `config.json`）；`完整页面` 打开 `dashboard.html`；`退出` 关闭 App（采样任务照常运行）。
 - **自启**：`~/Library/LaunchAgents/io.github.lithiumspectrum.balancebar.login.plist`，`RunAtLoad` + `LimitLoadToSessionType=Aqua`，仅在有图形登录会话时拉起。
@@ -118,7 +118,7 @@ chmod 600 secrets.json                    # chmod = change mode，600 = 仅本�
 git config core.hooksPath .githooks       # 启用凭据拦截钩子（clone 后必须执行一次）
 
 ./tracker.py doctor                       # 自检：配置/凭据/网络/登录/数据库
-./scripts/install_launchd.sh              # 安装每日 12:00 采样任务
+./scripts/install_launchd.sh              # 安装每日 07:30 采样任务
 ```
 
 ## 5. 常用命令
@@ -189,7 +189,9 @@ webhook 地址本身就是凭据（谁拿到谁能在群里发消息），它存
 - **长期保存**：SQLite 单文件，WAL 模式；一条记录约 60 字节，按每天 120 条算，一年约 2.6 MB。
 - **双份冗余**：同一份数据同时追加到按月 CSV，SQLite 损坏也能从 CSV 重建。
 - **备份**：直接拷 `data/` 目录即可；或 `./tracker.py export` 出全量 CSV 存到别处。
-- **精度**：余额保留 2 位小数。曲线按**天**取点：每天一个点（当天结算后的余额），充值当天多一个点（充值后的余额），点与点之间直线相连。实测扣费集中在上午（8–11 点为主，12:00 前基本完成）；偶尔在日志里看到"下午的扣费"，那是两次采样之间累积的差额被后面的采样一次性测到，属于**检测滞后**，不是扣费时刻。中午 12:00 采样因此能稳定拿到"当天扣完"的值。
+- **精度**：余额保留 2 位小数。曲线按**天**取点，每天一个点；充值当天多一个点。
+- **"一天"怎么划**：以计费起点 `sampling.day_boundary`（默认 08:00）为界——边界之前采到的样本算**前一天**。07:30 采到的还没开始当天扣费，它代表的就是前一天结算后的余额，所以那一点标在前一天；12:00 采到的已经进了当天计费窗口，标当天。这样相邻两点的差额正好等于中间那一天的全部扣费，日与日首尾相接、不重不漏。
+- **采晚的样本**：若某天是 Mac 睡眠后补跑的、采到了 08:00 之后，那个值可能只含当天的部分扣费，曲线上画成**空心环**并在悬停里注明"采样偏晚"。
 - **漏采**：Mac 睡眠时 launchd 会在唤醒后补跑。`status` 里的"采样完整度"按当前采样节拍（每天 1 次）计算，能看出漏了多少天。
 
 ## 8. 安全

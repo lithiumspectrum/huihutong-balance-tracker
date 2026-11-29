@@ -36,6 +36,33 @@ final class ChartView: NSView {
         didSet { needsDisplay = true }
     }
     var intervalMinutes: Int = 60
+    /// 计费窗口起点（"08:00"）：早于它的样本算前一天
+    var dayBoundary: String = "08:00" {
+        didSet { needsDisplay = true }
+    }
+
+    /// 边界偏移秒数
+    private var boundaryOffset: TimeInterval {
+        let parts = dayBoundary.replacingOccurrences(of: "：", with: ":")
+            .split(separator: ":").compactMap { Int($0) }
+        let hour = parts.count > 0 ? parts[0] : 8
+        let minute = parts.count > 1 ? parts[1] : 0
+        return TimeInterval(hour * 3600 + minute * 60)
+    }
+
+    /// 余额所属日：把边界之前的时刻往前推一天
+    private func balanceDay(of timestamp: TimeInterval) -> Date {
+        let date = Date(timeIntervalSince1970: timestamp).addingTimeInterval(-boundaryOffset)
+        return Calendar.current.startOfDay(for: date)
+    }
+
+    /// 这条样本是否落在计费窗口内或之后（值里可能含当天的部分扣费）
+    private func isLateSample(_ timestamp: TimeInterval) -> Bool {
+        let date = Date(timeIntervalSince1970: timestamp)
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: date)
+        let minutes = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+        return Double(minutes) * 60 >= boundaryOffset
+    }
 
     override var isFlipped: Bool { true }
 
@@ -133,7 +160,11 @@ final class ChartView: NSView {
         dateFormatter.dateFormat = dailyMode ? "MM-dd" : "MM-dd HH:mm"
         for index in 0...3 {
             let t = t0 + (t1 - t0) * Double(index) / 3.0
-            let label = dateFormatter.string(from: Date(timeIntervalSince1970: t))
+            // 绘图区右侧留了 6% 空白，t1 会超出最后一个点；天级标签要夹到最后一个点，
+            // 否则右端会多出一个"其实是空的"日期
+            let clamped = dailyMode ? min(t, pts.last?.t ?? t) : t
+            let labelDate = dailyMode ? balanceDay(of: clamped) : Date(timeIntervalSince1970: t)
+            let label = dateFormatter.string(from: labelDate)
             let size = (label as NSString).size(withAttributes: tickAttrs)
             var xPos = x(t) - size.width / 2
             xPos = min(max(plot.minX, xPos), plot.maxX - size.width)
@@ -206,7 +237,12 @@ final class ChartView: NSView {
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = dailyMode ? "MM-dd" : "MM-dd HH:mm"
         let money = "¥" + String(format: "%.2f", point.v)
-        let stamp = formatter.string(from: Date(timeIntervalSince1970: point.t))
+        let stampDate = dailyMode ? balanceDay(of: point.t) : Date(timeIntervalSince1970: point.t)
+        let stamp = formatter.string(from: stampDate)
+        // 采样时刻单独一行：让"这是哪天的余额"和"什么时候采的"分得清
+        let clockFormatter = DateFormatter()
+        clockFormatter.locale = Locale(identifier: "zh_CN")
+        clockFormatter.dateFormat = "HH:mm"
         let moneyAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
             .foregroundColor: Theme.text
@@ -223,9 +259,23 @@ final class ChartView: NSView {
         let stampSize = (stamp as NSString).size(withAttributes: dimAttrs)
         let tag = point.recharge ? "充值后" : ""
         let tagSize = (tag as NSString).size(withAttributes: rechargeAttr)
-
-        let boxW = max(moneySize.width, stampSize.width + (tag.isEmpty ? 0 : tagSize.width + 8)) + 20
-        let boxH: CGFloat = 42
+        // 天级模式再补一行"采样 HH:mm"，以及"采晚"提示
+        var notes: [String] = []
+        let late = dailyMode && isLateSample(point.t)
+        if dailyMode {
+            notes.append("采样 " + clockFormatter.string(from: Date(timeIntervalSince1970: point.t)))
+            if late { notes.append("采样偏晚") }
+        }
+        let noteAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 9),
+            .foregroundColor: late && notes.count > 1
+                ? NSColor(srgbRed: 0.796, green: 0.835, blue: 0.882, alpha: 1) : Theme.dim
+        ]
+        let noteWidths = notes.map { ($0 as NSString).size(withAttributes: noteAttrs).width }
+        let boxW = max(moneySize.width,
+                       max(stampSize.width + (tag.isEmpty ? 0 : tagSize.width + 8),
+                           noteWidths.max() ?? 0)) + 20
+        let boxH: CGFloat = 42 + CGFloat(notes.count) * 12
         var boxX = xPos + 12
         if boxX + boxW > bounds.maxX - 6 { boxX = xPos - boxW - 12 }
         boxX = max(bounds.minX + 6, boxX)
@@ -245,6 +295,10 @@ final class ChartView: NSView {
         if !tag.isEmpty {
             (tag as NSString).draw(at: NSPoint(x: boxX + 10 + stampSize.width + 8, y: boxY + 25),
                                    withAttributes: rechargeAttr)
+        }
+        for (index, note) in notes.enumerated() {
+            (note as NSString).draw(at: NSPoint(x: boxX + 10, y: boxY + 38 + CGFloat(index) * 12),
+                                    withAttributes: noteAttrs)
         }
     }
 
@@ -354,6 +408,13 @@ final class ChartView: NSView {
                 Theme.bg.withAlphaComponent(0.85).setStroke()
                 dot.lineWidth = 1.2
                 dot.stroke()
+            } else if isLateSample(point.t) {
+                // 采样已进入计费窗口：空心环表示"这个值可能只含当天的部分扣费"
+                let ring = NSBezierPath(ovalIn: NSRect(x: center.x - 3.0, y: center.y - 3.0,
+                                                       width: 6.0, height: 6.0))
+                NSColor(srgbRed: 0.796, green: 0.835, blue: 0.882, alpha: 0.9).setStroke()
+                ring.lineWidth = 1.5
+                ring.stroke()
             } else {
                 let dot = NSBezierPath(ovalIn: NSRect(x: center.x - 2.6, y: center.y - 2.6,
                                                       width: 5.2, height: 5.2))

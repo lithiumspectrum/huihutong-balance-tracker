@@ -138,7 +138,7 @@ final class BalanceViewController: NSViewController {
     private let height: CGFloat = 622
 
     private let roomLabel = makeLabel("宿舍水电余额", size: 13, weight: .semibold)
-    private let subtitleLabel = makeLabel("每天 12:00 采样 · 充值后手动补采", size: 10, color: Theme.dim)
+    private let subtitleLabel = makeLabel("每天 07:30 采样（08:00 前）· 充值后手动补采", size: 10, color: Theme.dim)
     private let currencyLabel = makeLabel("¥", size: 17, weight: .medium, color: Theme.dim)
     private let balanceLabel = makeLabel("—", size: 34, weight: .semibold)
     private let pill = PillView()
@@ -323,9 +323,15 @@ final class BalanceViewController: NSViewController {
         case .none: color = Theme.dim
         }
         pill.update(text: store.healthText, color: color)
-        // 每日模式下表头跟随"当天的点"，否则会出现"采样于 16:34"但曲线最后一个点在 09:44
-        let headerDate = store.dailyMode ? store.dailyPoints.last?.date : store.latestDate
-        sampleTimeLabel.stringValue = headerDate.map { "采样于 " + Self.stamp($0) } ?? ""
+        // 每日模式下要说清两件事：这个余额属于哪一天、实际是什么时候采的。
+        // 06:00/07:30 采到的是"前一天结算后"的值，只写"采样于"会让人误以为是当天的余额。
+        if store.dailyMode, let point = store.dailyPoints.last {
+            let day = Self.dayStamp(store.balanceDay(of: point.date))
+            let clock = Self.clockStamp(point.date)
+            sampleTimeLabel.stringValue = "结算日 " + day + " · 采样 " + clock
+        } else {
+            sampleTimeLabel.stringValue = store.latestDate.map { "采样于 " + Self.stamp($0) } ?? ""
+        }
         failLabel.stringValue = store.consecutiveFails > 0 ? "连续 \(store.consecutiveFails) 次采样失败" : ""
 
         let insufficient = store.samples.count < 8
@@ -369,6 +375,7 @@ final class BalanceViewController: NSViewController {
     /// 按当前范围把数据喂给曲线：每日模式喂 dailyPoints，其余模式喂原始样本
     private func applyChartData() {
         chart.dailyMode = store.dailyMode
+        chart.dayBoundary = store.dayBoundary
         if store.dailyMode {
             chart.dailyPoints = visibleDailyPoints()
             chart.samples = []
@@ -497,6 +504,20 @@ final class BalanceViewController: NSViewController {
             string: "阈值 ¥" + String(format: "%.0f", value),
             attributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
                          .foregroundColor: Theme.dim])
+    }
+
+    static func dayStamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "MM-dd"
+        return formatter.string(from: date)
+    }
+
+    static func clockStamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
     }
 
     static func stamp(_ date: Date) -> String {

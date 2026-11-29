@@ -58,7 +58,10 @@ DEFAULT_CONFIG = {
         # mode = "daily"：每天只在 daily_at 采一次（约 24 小时一个点，够看趋势）
         # mode = "window"：在 window 时段密集采样（保留给需要研究扣费细节时手动跑 watch）
         "mode": "daily",
-        "daily_at": "12:00",
+        # daily_at 要早于 day_boundary（计费窗口起点），这样每天采到的值一定是
+        # "前一天已经结算完"的余额，日与日之间首尾相接、不重不漏。
+        "daily_at": "06:00",
+        "day_boundary": "08:00",
         "interval_minutes": 60,
         "window": {"start": "08:00", "end": "09:00", "interval_seconds": 30},
     },
@@ -548,18 +551,35 @@ def sampling_mode(cfg: dict) -> str:
     return str((cfg.get("sampling") or {}).get("mode") or "daily")
 
 
+def day_boundary(cfg: dict) -> tuple:
+    """计费窗口起点，默认 08:00。用来判断一条样本的余额"属于哪一天"。"""
+    raw = str((cfg.get("sampling") or {}).get("day_boundary") or "08:00")
+    return _parse_hhmm(raw)
+
+
+def balance_day(ts: int, boundary: tuple):
+    """余额所属日：把边界之前的时刻算作前一天。
+
+    边界 08:00 时，11-30 06:00 的样本往回推 8 小时是 11-29 22:00，
+    属于 11-29 —— 因为 11-30 的扣费还没发生，这条余额仍是 11-29 结算后的值。
+    反过来说，12:00 的样本往回推是当天 04:00，仍算当天（当天已开始扣费）。
+    """
+    shifted = datetime.fromtimestamp(ts, TZ_LOCAL) - timedelta(
+        hours=boundary[0], minutes=boundary[1])
+    return shifted.date()
+
+
 def daily_points(conn, cfg: dict) -> list:
     """把采样序列压成"每天一个点 + 充值点"，供每日曲线使用。
 
-    规则（用户口述）：
-      - 每天一个点，取该日最接近 daily_at（默认 12:00）的那条样本，
-        它代表"当天结算之后的余额"；
-      - 如果当天充过钱，再加一个点，位置就是充值后的第一条样本（通常来自
-        App 里的"立即采样"），这样曲线会出现一个向上的台阶。
-    这样一张图最多 2 点/天：平时一天一个点，充值日两个点。
+    规则：
+      - "一天"以计费窗口起点 day_boundary（默认 08:00）为界：边界之前的样本算前一天。
+        因此每天 06:00 采到的这条，代表的是"前一天结算完成之后"的余额；
+      - 每天一个点，取该天内**最晚**的一条样本（越晚越接近结算完成，漏采也不会取到半截值）；
+      - 某条样本余额比上一条高，就额外记一个充值点（通常来自 App 里的"立即采样"）。
+    这样点与点之间首尾相接：相邻两点的差额正好就是中间那一天的全部扣费。
     """
-    daily_at = str((cfg.get("sampling") or {}).get("daily_at") or "12:00")
-    hour, minute = _parse_hhmm(daily_at)
+    boundary = day_boundary(cfg)
     rows = conn.execute("SELECT ts, balance FROM samples WHERE ok=1 ORDER BY ts").fetchall()
     rows = [(int(r[0]), float(r[1])) for r in rows]
     if not rows:
@@ -567,13 +587,11 @@ def daily_points(conn, cfg: dict) -> list:
 
     by_day = {}
     for ts, balance in rows:
-        day = datetime.fromtimestamp(ts, TZ_LOCAL).date()
-        by_day.setdefault(day, []).append((ts, balance))
+        by_day.setdefault(balance_day(ts, boundary), []).append((ts, balance))
 
     points = []
-    for day, items in sorted(by_day.items()):
-        target = datetime(day.year, day.month, day.day, hour, minute, tzinfo=TZ_LOCAL)
-        rep = min(items, key=lambda it: abs(datetime.fromtimestamp(it[0], TZ_LOCAL) - target))
+    for _day, items in sorted(by_day.items()):
+        rep = max(items, key=lambda it: it[0])
         points.append([rep[0], rep[1], "day"])
 
     # 充值点：相邻样本余额上升（含手动补采的那一笔）
@@ -828,7 +846,8 @@ def render_dashboard(conn, cfg: dict) -> str:
         "generated_at": now_local().strftime("%Y-%m-%d %H:%M"),
         "threshold": threshold,
         "mode": sampling_mode(cfg),
-        "daily_at": str((cfg.get("sampling") or {}).get("daily_at") or "12:00"),
+        "daily_at": str((cfg.get("sampling") or {}).get("daily_at") or "06:00"),
+        "day_boundary": str((cfg.get("sampling") or {}).get("day_boundary") or "08:00"),
         "daily_points": daily_points(conn, cfg),
         "interval_minutes": int(cfg["sampling"]["interval_minutes"]),
         "default_window": cfg["dashboard"].get("default_window", "30d"),
@@ -1093,8 +1112,9 @@ def cmd_status(args) -> int:
     print("阈值    : ¥%.2f" % threshold)
     win = (cfg.get("sampling") or {}).get("window") or {}
     if sampling_mode(cfg) == "daily":
-        print("采样策略: 每天 %s 采一次（每日曲线按天取点，充值后手动补采）"
-              % str((cfg.get("sampling") or {}).get("daily_at") or "12:00"))
+        print("采样策略: 每天 %s 采一次（在 %s 计费开始前，采到的就是前一天结算后的余额）"
+              % (str((cfg.get("sampling") or {}).get("daily_at") or "06:00"),
+                 str((cfg.get("sampling") or {}).get("day_boundary") or "08:00")))
     elif win.get("start") and win.get("end"):
         print("采样策略: 每天 %s–%s 每 %d 秒密集采样，其余时间手动补采"
               % (win["start"], win["end"], int(win.get("interval_seconds") or 30)))
@@ -1274,7 +1294,8 @@ def cmd_setup(args) -> int:
     print("房间：%s" % label)
     print("room_id（余额接口用）：%s" % cfg["room"]["room_id"])
     print("当前余额：¥%.2f" % balance)
-    print("下一步：./scripts/install_launchd.sh 安装每天 12:00 的采样任务")
+    print("下一步：./scripts/install_launchd.sh 安装每日采样任务（%s）"
+          % str((cfg.get("sampling") or {}).get("daily_at") or "06:00"))
     return 0
 
 

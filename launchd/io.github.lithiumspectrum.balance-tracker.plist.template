@@ -2,8 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   launchd 用户级定时任务模板（由 scripts/install_launchd.sh 填充占位符后安装）。
-  每天 12:00 采一次余额：扣费集中在上午（8–11 点为主，偶尔更晚），
-  中午取到的值就是"当天结算之后"的余额，一天一个点足够看趋势。
+  每天 07:30 采一次余额：扣费发生在 08:00 之后（实测 08:00–11:00）。
+  在计费开始之前采，拿到的就一定是"前一天已经结算完"的余额，
+  所以这条样本归属于前一天，日与日之间首尾相接、不重不漏。
   充值后手动点菜单栏 App 的"立即采样"补一笔，曲线上会出现向上的台阶。
   需要研究扣费细节时，再手动跑 `tracker.py watch` 做窗口密集采样。
 -->
@@ -26,9 +27,9 @@
     <key>StartCalendarInterval</key>
     <dict>
         <key>Hour</key>
-        <integer>12</integer>
+        <integer>7</integer>
         <key>Minute</key>
-        <integer>0</integer>
+        <integer>30</integer>
     </dict>
 
     <key>RunAtLoad</key>
