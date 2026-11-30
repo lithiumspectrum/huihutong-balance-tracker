@@ -476,6 +476,26 @@ def db_path(cfg: dict) -> str:
     return path
 
 
+def _ensure_unique_ts(conn: sqlite3.Connection) -> None:
+    """同一秒只允许一条采样。
+
+    INSERT OR IGNORE 本来就想靠主键去重，但表上并没有唯一约束，于是 App 里连点两次
+    "立即采样"会落下两条同秒记录（历史里已有一条）。这里先清掉历史重复（同 ts 只留
+    最后一条），再补上唯一索引，之后的重复插入才会真的被忽略。
+    """
+    dup = conn.execute(
+        "SELECT COUNT(*) FROM (SELECT ts FROM samples GROUP BY ts HAVING COUNT(*) > 1)"
+    ).fetchone()[0]
+    if dup:
+        removed = conn.execute(
+            "DELETE FROM samples WHERE id NOT IN (SELECT MAX(id) FROM samples GROUP BY ts)"
+        ).rowcount
+        conn.commit()
+        log("清理同秒重复样本 %d 条" % removed)
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_samples_ts_unique ON samples(ts)")
+    conn.commit()
+
+
 def db_connect(cfg: dict) -> sqlite3.Connection:
     ensure_dirs()
     os.makedirs(os.path.dirname(db_path(cfg)), exist_ok=True)
@@ -484,6 +504,7 @@ def db_connect(cfg: dict) -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(SCHEMA)
     conn.commit()
+    _ensure_unique_ts(conn)
     return conn
 
 
@@ -569,6 +590,34 @@ def balance_day(ts: int, boundary: tuple):
     return shifted.date()
 
 
+def day_end_ts(day, boundary: tuple) -> int:
+    """某个"余额日"的结束时刻：也就是下一天计费开始的时刻（默认次日 08:00）。
+
+    用来判断这一天是否已经结算完 —— 还没走完的日子（比如现在 20 点，今天
+    的 08:00 才刚开始，要到明天 08:00 才算结束）不能拿去算日均或当日扣费。
+    """
+    start = datetime.combine(day, datetime.min.time()).replace(tzinfo=TZ_LOCAL)
+    return int((start + timedelta(days=1, hours=boundary[0], minutes=boundary[1])).timestamp())
+
+
+def settlements_by_day(samples: list, boundary: tuple) -> dict:
+    """按"余额所属日"汇总扣费，只累加下降（充值时余额上升，不计入消耗）。
+
+    为什么必须按余额日而不是自然日：一次扣费可能落在 00:20，而它扣的是前一天的
+    用量；按自然日归档会把两天的钱混进同一个日子。这就是"最近一次结算"算出
+    ¥16.11（9.71 + 6.40，其实分属 11-29 与 11-30）的原因。
+    """
+    per_day = {}
+    for i in range(1, len(samples)):
+        ts, balance = samples[i]
+        delta = balance - samples[i - 1][1]
+        if delta >= -0.005:
+            continue
+        day = balance_day(ts, boundary)
+        per_day[day] = per_day.get(day, 0.0) + (-delta)
+    return per_day
+
+
 def daily_points(conn, cfg: dict) -> list:
     """把采样序列压成"每天一个点 + 充值当天的两个点"，供每日曲线使用。
 
@@ -586,12 +635,13 @@ def daily_points(conn, cfg: dict) -> list:
     if not rows:
         return []
 
-    # 先找出充值：余额比上一条高，就是充值了（通常来自 App 里的"立即采样"）
+    # 先找出充值：余额比上一条高，就是充值了（通常来自 App 里的"立即采样"）。
+    # 一天里可能充多次，所以按天存成列表，而不是只留最后一笔
     recharges = {}
     for i in range(1, len(rows)):
         if rows[i][1] - rows[i - 1][1] > 0.005:
-            recharges[balance_day(rows[i][0], boundary)] = (
-                rows[i][0], rows[i][1], rows[i - 1][1])   # 时刻、充值后、充值前
+            recharges.setdefault(balance_day(rows[i][0], boundary), []).append(
+                (rows[i][0], rows[i][1], rows[i - 1][1]))   # 时刻、充值后、充值前
 
     by_day = {}
     for ts, balance in rows:
@@ -599,16 +649,18 @@ def daily_points(conn, cfg: dict) -> list:
 
     points = []
     for day, items in sorted(by_day.items()):
-        recharge = recharges.get(day)
-        if recharge is None:
+        day_recharges = recharges.get(day)
+        if not day_recharges:
             rep = max(items, key=lambda it: it[0])
             points.append([rep[0], rep[1], "day"])
             continue
-        # 充值当天：充值前那一段的最后一笔 + 充值后
-        before = [it for it in items if it[0] < recharge[0]]
+        # 充值当天：第一次充值之前那一段的最后一笔 + 每一笔充值后的值
+        # （一天充两次时就形成两级台阶，而不是只显示最后一次）
+        before = [it for it in items if it[0] < day_recharges[0][0]]
         rep = max(before, key=lambda it: it[0]) if before else min(items, key=lambda it: it[0])
         points.append([rep[0], rep[1], "day"])
-        points.append([recharge[0], recharge[1], "recharge", recharge[2]])
+        for recharge in day_recharges:
+            points.append([recharge[0], recharge[1], "recharge", recharge[2]])
 
     points.sort(key=lambda p: p[0])
     merged = []
@@ -631,11 +683,24 @@ def expected_seconds_for(cfg: dict) -> float:
     return float((cfg.get("sampling") or {}).get("interval_minutes") or 60) * 60.0
 
 
-def compute_stats(conn, threshold: float, expected_seconds: float = 3600.0) -> dict:
+def compute_stats(conn, cfg: dict) -> dict:
+    """汇总给曲线页 / App / 提醒共用的一组统计。
+
+    口径统一以"余额日"（计费边界 08:00 划分）为单位：
+      - 日均：最近若干个**已经结束**的余额日的扣费均值；
+      - 最近一次结算：最近一个已结束余额日的扣费合计（当天还在进行中，不参与）；
+      - 当日已扣：今天这个余额日到目前为止的扣费，单独给出，便于对照。
+    """
+    threshold = float(cfg["alert"]["threshold_yuan"])
+    boundary = day_boundary(cfg)
+    mode = sampling_mode(cfg)
+    expected_seconds = expected_seconds_for(cfg)
+
     ok_rows = conn.execute(
         "SELECT ts, balance FROM samples WHERE ok=1 ORDER BY ts"
     ).fetchall()
     samples = [[int(row[0]), float(row[1])] for row in ok_rows]
+
     changes = []
     prev = None
     for ts, balance in samples:
@@ -647,23 +712,31 @@ def compute_stats(conn, threshold: float, expected_seconds: float = 3600.0) -> d
     latest = samples[-1] if samples else None
     now_ts = int(time.time())
 
-    # 最近 7 天消耗：只累加"下降"，充值（上升）不计入。
-    # 分母必须是"已经观测了多少天"，不能是"从第一次出现下降算起"：
-    # 计费集中在上午，某天没花钱就没有下降事件，一旦按"首次下降"起算，
-    # 这一天会被整段丢掉，把两天的消耗摊到一天上（实测算出 ¥22.8，实际约 ¥14）。
-    window_start = (max(samples[0][0], now_ts - 7 * 86400) if samples else now_ts)
-    used_7d = 0.0
-    for i in range(1, len(samples)):
-        ts, balance = samples[i]
-        if ts < window_start:
-            continue
-        delta = balance - samples[i - 1][1]
-        if delta < 0:
-            used_7d += -delta
-    observed_days = (max(1.0, min(7.0, (now_ts - window_start) / 86400.0))
-                     if samples else 7.0)
-    avg_daily = used_7d / observed_days if used_7d > 0 else 0.0
+    # ---- 按余额日汇总 ----
+    per_day = settlements_by_day(samples, boundary)
+    today = balance_day(now_ts, boundary)
+    # 已经结束的余额日：从第一条样本那天到昨天，逐日列出。
+    # 注意这里是"逐日枚举"而不是只看有扣费的日子——某天一分钱没花（人不在宿舍）
+    # 也要算进分母，否则等于把 6 天的钱摊到 5 天，日均被高估。
+    completed = []
+    if samples:
+        cursor_day = balance_day(samples[0][0], boundary)
+        while day_end_ts(cursor_day, boundary) <= now_ts:
+            completed.append(cursor_day)
+            cursor_day = cursor_day + timedelta(days=1)
 
+    if completed:
+        recent = completed[-7:]
+        avg_daily = sum(per_day.get(d, 0.0) for d in recent) / len(recent)
+    else:
+        recent = []
+        avg_daily = 0.0
+
+    last_settlement = per_day.get(completed[-1], 0.0) if completed else 0.0
+    last_settled_day = completed[-1] if completed else None
+    today_used = per_day.get(today, 0.0)
+
+    # ---- 近 24 小时（旧的密集采样模式仍然用这个口径） ----
     used_24h = 0.0
     for i in range(1, len(samples)):
         ts, balance = samples[i]
@@ -677,15 +750,20 @@ def compute_stats(conn, threshold: float, expected_seconds: float = 3600.0) -> d
             min_30d = balance if min_30d is None else min(min_30d, balance)
             max_30d = balance if max_30d is None else max(max_30d, balance)
 
-    days_left = None
-    if latest and avg_daily > 0:
-        days_left = latest[1] / avg_daily
+    days_left = latest[1] / avg_daily if (latest and avg_daily > 0) else None
 
+    # ---- 覆盖率 ----
     coverage = None
-    if len(samples) >= 2:
-        span_seconds = samples[-1][0] - samples[0][0]
-        expected = span_seconds / max(1.0, expected_seconds) + 1
-        coverage = min(100.0, 100.0 * len(samples) / expected) if expected else None
+    if samples:
+        if mode == "daily":
+            # 每天只该有一个点：按"有多少个余额日拿到过数据 / 一共跨了多少个余额日"算
+            days_with_data = len({balance_day(ts, boundary) for ts, _ in samples})
+            span_days = (today - balance_day(samples[0][0], boundary)).days + 1
+            coverage = min(100.0, 100.0 * days_with_data / span_days) if span_days > 0 else None
+        elif len(samples) >= 2:
+            span_seconds = samples[-1][0] - samples[0][0]
+            expected = span_seconds / max(1.0, expected_seconds) + 1
+            coverage = min(100.0, 100.0 * len(samples) / expected) if expected else None
 
     return {
         "samples": samples,
@@ -697,6 +775,10 @@ def compute_stats(conn, threshold: float, expected_seconds: float = 3600.0) -> d
             "first_iso": iso(datetime.fromtimestamp(samples[0][0], TZ_LOCAL)) if samples else None,
             "used_24h": round(used_24h, 2),
             "avg_daily_7d": round(avg_daily, 2),
+            "avg_days": len(recent) if completed else 0,
+            "last_settlement": round(last_settlement, 2),
+            "last_settled_day": (last_settled_day.strftime("%m-%d") if last_settled_day else None),
+            "today_used": round(today_used, 2),
             "days_left": (round(days_left, 1) if days_left is not None else None),
             "min_30d": (round(min_30d, 2) if min_30d is not None else None),
             "max_30d": (round(max_30d, 2) if max_30d is not None else None),
@@ -791,7 +873,7 @@ def check_alerts(conn, cfg: dict, balance, ok: bool, error: str) -> list:
         latest_ts = conn.execute(
             "SELECT ts FROM samples WHERE ok=1 ORDER BY ts DESC LIMIT 1").fetchone()[0]
         prev_balance = prev_ok_balance(conn, latest_ts)
-        stats = compute_stats(conn, threshold, expected_seconds_for(cfg))
+        stats = compute_stats(conn, cfg)
         avg_daily = stats["stats"]["avg_daily_7d"]
         days_left = stats["stats"]["days_left"]
 
@@ -850,13 +932,13 @@ def check_alerts(conn, cfg: dict, balance, ok: bool, error: str) -> list:
 # --------------------------------------------------------------------------- #
 def render_dashboard(conn, cfg: dict) -> str:
     threshold = float(cfg["alert"]["threshold_yuan"])
-    data = compute_stats(conn, threshold, expected_seconds_for(cfg))
+    data = compute_stats(conn, cfg)
     payload = {
         "room": cfg["room"]["label"],
         "generated_at": now_local().strftime("%Y-%m-%d %H:%M"),
         "threshold": threshold,
         "mode": sampling_mode(cfg),
-        "daily_at": str((cfg.get("sampling") or {}).get("daily_at") or "06:00"),
+        "daily_at": str((cfg.get("sampling") or {}).get("daily_at") or "07:30"),
         "day_boundary": str((cfg.get("sampling") or {}).get("day_boundary") or "08:00"),
         "daily_points": daily_points(conn, cfg),
         "interval_minutes": int(cfg["sampling"]["interval_minutes"]),
@@ -893,7 +975,8 @@ def do_sample(cfg: dict, sec: dict, quiet: bool = False,
     result = fetch_balance(cfg, sec, allow_login=allow_login)
     ts = int(time.time())
     stored = insert_sample(conn, ts, result["balance"], result["raw"], result["ok"])
-    if cfg["storage"].get("csv_mirror", True):
+    # 同一秒的重复采样不再写 CSV，否则镜像里会出现两行一样的记录
+    if stored and cfg["storage"].get("csv_mirror", True):
         csv_mirror(ts, result["balance"], result["raw"], result["ok"])
 
     if result["ok"]:
@@ -1052,47 +1135,59 @@ def cmd_watch(args) -> int:
 
 
 def cmd_analyze(args) -> int:
-    """按天拆出每一次余额变动，便于倒推计费规则（哪天、几点、扣几次、每次多少）。"""
+    """按余额日拆出每一次扣费，便于倒推计费规则（哪天、几点、扣几次、每次多少）。"""
     cfg = load_config()
+    boundary = day_boundary(cfg)
     days = max(1, int(args.days or 7))
     cutoff = int(time.time()) - days * 86400
     conn = db_connect(cfg)
-    rows = conn.execute("SELECT ts, ts_iso, balance FROM samples WHERE ok=1 AND ts>=? ORDER BY ts",
+    # 把窗口之前最后一条也取出来当基准，否则窗口内第一笔下降会被吞掉
+    baseline = conn.execute(
+        "SELECT ts, balance FROM samples WHERE ok=1 AND ts<? ORDER BY ts DESC LIMIT 1",
+        (cutoff,)).fetchone()
+    rows = conn.execute("SELECT ts, balance FROM samples WHERE ok=1 AND ts>=? ORDER BY ts",
                         (cutoff,)).fetchall()
     fails = conn.execute("SELECT COUNT(*) FROM samples WHERE ok=0 AND ts>=?",
                          (cutoff,)).fetchone()[0]
     conn.close()
 
+    seq = ([tuple(baseline)] if baseline else []) + [tuple(r) for r in rows]
     changes = []
     prev = None
-    for ts, ts_iso, balance in rows:
+    for ts, balance in seq:
         if prev is not None:
             delta = round(balance - prev, 2)
             if abs(delta) >= 0.005:
-                changes.append({"ts": ts, "iso": ts_iso, "delta": delta})
+                changes.append({"ts": int(ts), "delta": delta})
         prev = balance
 
+    # 按"余额日"归组，而不是自然日：00:20 那笔扣的是前一天的用量
     by_day = {}
     for item in changes:
-        by_day.setdefault(item["iso"][:10], []).append(item)
+        by_day.setdefault(balance_day(item["ts"], boundary), []).append(item)
 
-    print("统计范围：最近 %d 天（有效样本 %d 条，失败 %d 次）" % (days, len(rows), fails))
+    print("统计范围：最近 %d 天（有效样本 %d 条，失败 %d 次；按余额日 %02d:%02d 划分）"
+          % (days, len(rows), fails, boundary[0], boundary[1]))
     spends, gaps = [], []
+    now_ts = int(time.time())
     for day in sorted(by_day):
         items = by_day[day]
         used = sum(-c["delta"] for c in items if c["delta"] < 0)
         added = sum(c["delta"] for c in items if c["delta"] > 0)
-        print("\n%s   扣费 %d 次   合计 ¥%.2f%s"
-              % (day, len([c for c in items if c["delta"] < 0]), used,
-                 ("   充值 +¥%.2f" % added) if added > 0 else ""))
+        done = day_end_ts(day, boundary) <= now_ts
+        print("\n%s   扣费 %d 次   合计 ¥%.2f%s%s"
+              % (day.isoformat(), len([c for c in items if c["delta"] < 0]), used,
+                 ("   充值 +¥%.2f" % added) if added > 0 else "",
+                 "" if done else "   （进行中，尚未结算完）"))
         prev_ts = None
         for c in items:
+            stamp = datetime.fromtimestamp(c["ts"], TZ_LOCAL).strftime("%H:%M:%S")
             if c["delta"] < 0:
                 spends.append(-c["delta"])
             if prev_ts is not None and c["delta"] < 0:
                 gaps.append((c["ts"] - prev_ts) / 60.0)
             prev_ts = c["ts"]
-            print("    %s    %+.2f" % (c["iso"][11:19], c["delta"]))
+            print("    %s    %+.2f" % (stamp, c["delta"]))
     if not changes:
         print("\n这段时间没有余额变动（或样本不足）。")
         return 0
@@ -1116,14 +1211,14 @@ def cmd_status(args) -> int:
     cfg, sec = load_config(), load_secrets()
     conn = db_connect(cfg)
     threshold = float(cfg["alert"]["threshold_yuan"])
-    data = compute_stats(conn, threshold, expected_seconds_for(cfg))
+    data = compute_stats(conn, cfg)
     latest = data["latest"]
     print("房间    : %s" % cfg["room"]["label"])
     print("阈值    : ¥%.2f" % threshold)
     win = (cfg.get("sampling") or {}).get("window") or {}
     if sampling_mode(cfg) == "daily":
         print("采样策略: 每天 %s 采一次（在 %s 计费开始前，采到的就是前一天结算后的余额）"
-              % (str((cfg.get("sampling") or {}).get("daily_at") or "06:00"),
+              % (str((cfg.get("sampling") or {}).get("daily_at") or "07:30"),
                  str((cfg.get("sampling") or {}).get("day_boundary") or "08:00")))
     elif win.get("start") and win.get("end"):
         print("采样策略: 每天 %s–%s 每 %d 秒密集采样，其余时间手动补采"
@@ -1135,9 +1230,12 @@ def cmd_status(args) -> int:
         mask(sec["openid"]), mask(sec["unionid"]), mask(sec["token"])))
     if latest:
         print("当前余额: ¥%.2f  (%s)" % (latest["balance"], latest["iso"]))
-        print("近7日均耗: ¥%.2f/天   预计可用: %s 天" % (
-            data["stats"]["avg_daily_7d"],
+        print("日均消耗: ¥%.2f/天（%d 个完整日）   预计可用: %s 天" % (
+            data["stats"]["avg_daily_7d"], data["stats"]["avg_days"],
             data["stats"]["days_left"] if data["stats"]["days_left"] is not None else "数据不足"))
+        print("最近结算: %s 全天 ¥%.2f   当日已扣: ¥%.2f" % (
+            data["stats"]["last_settled_day"] or "—",
+            data["stats"]["last_settlement"], data["stats"]["today_used"]))
     else:
         print("当前余额: 无有效采样")
     print("有效采样: %d 条，起始于 %s" % (data["stats"]["count"], data["stats"]["first_iso"] or "—"))
@@ -1305,7 +1403,7 @@ def cmd_setup(args) -> int:
     print("room_id（余额接口用）：%s" % cfg["room"]["room_id"])
     print("当前余额：¥%.2f" % balance)
     print("下一步：./scripts/install_launchd.sh 安装每日采样任务（%s）"
-          % str((cfg.get("sampling") or {}).get("daily_at") or "06:00"))
+          % str((cfg.get("sampling") or {}).get("daily_at") or "07:30"))
     return 0
 
 

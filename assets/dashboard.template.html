@@ -111,8 +111,8 @@
   </section>
 
   <section class="cards">
-    <div class="card"><div class="k">近 7 天日均消耗</div><div class="v" id="s1">—</div><div class="n">按余额下降累计估算</div></div>
-    <div class="card"><div class="k" id="s2k">近 24 小时消耗</div><div class="v" id="s2">—</div><div class="n">不含充值时段</div></div>
+    <div class="card"><div class="k">近 7 天日均消耗</div><div class="v" id="s1">—</div><div class="n" id="s1n">按余额下降累计估算</div></div>
+    <div class="card"><div class="k" id="s2k">近 24 小时消耗</div><div class="v" id="s2">—</div><div class="n" id="s2n">不含充值时段</div></div>
     <div class="card"><div class="k">预计可用</div><div class="v" id="s3">—</div><div class="n" id="s3n">按近 7 日均耗推算</div></div>
     <div class="card"><div class="k">有效采样</div><div class="v" id="s4">—</div><div class="n" id="s4n">起始时间</div></div>
   </section>
@@ -199,8 +199,16 @@ function renderHeader(){
   }
 
   const st = STATE.stats;
+  // 日均与"最近一次结算"都以完整的余额日为单位：当天还没结算完，不掺进来
   el("s1").innerHTML = st.avg_daily_7d > 0 ? fmtMoney(st.avg_daily_7d) + "<small>/天</small>" : "—";
-  el("s2").innerHTML = st.used_24h > 0 ? fmtMoney(st.used_24h) : "—";
+  if(DAILY){
+    el("s1n") && (el("s1n").textContent = st.avg_days ? "按最近 " + st.avg_days + " 个完整日" : "按余额下降累计估算");
+    el("s2").innerHTML = st.last_settlement > 0 ? fmtMoney(st.last_settlement) : "—";
+    el("s2n").textContent = (st.last_settled_day ? st.last_settled_day + " 全天" : "尚无完整日") +
+      (st.today_used > 0 ? " · 今日已扣 " + fmtMoney(st.today_used) : "");
+  } else {
+    el("s2").innerHTML = st.used_24h > 0 ? fmtMoney(st.used_24h) : "—";
+  }
   el("s3").innerHTML = st.days_left !== null ? st.days_left + "<small>天</small>" : "—";
   el("s3n").textContent = st.avg_daily_7d > 0 ? "按日均 " + fmtMoney(st.avg_daily_7d) + " 推算" : "数据不足";
   el("s4").innerHTML = st.count + "<small>条</small>";

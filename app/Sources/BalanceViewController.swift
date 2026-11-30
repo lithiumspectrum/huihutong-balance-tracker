@@ -146,6 +146,7 @@ final class BalanceViewController: NSViewController {
     private let failLabel = makeLabel("", size: 10, color: Theme.bad)
 
     private var statValues: [NSTextField] = []
+    private var statTitles: [NSTextField] = []
 
     private let chart = ChartView(frame: .zero)
     private let chartTitle = makeLabel("余额曲线", size: 11.5, weight: .semibold)
@@ -232,6 +233,7 @@ final class BalanceViewController: NSViewController {
             card.addSubview(title)
             card.addSubview(value)
             statValues.append(value)
+            statTitles.append(title)
             root.addSubview(card)
         }
 
@@ -338,9 +340,17 @@ final class BalanceViewController: NSViewController {
         statValues[0].stringValue = store.avgDaily > 0 ? "¥" + String(format: "%.2f", store.avgDaily)
             : (insufficient ? "积累中" : "—")
         statValues[0].textColor = store.avgDaily > 0 ? Theme.text : Theme.dim
-        statValues[1].stringValue = store.used24h > 0 ? "¥" + String(format: "%.2f", store.used24h)
+        // 按日采样时，这张卡报"最近一个已经结算完的余额日"，而不是滚动 24 小时累加，
+        // 否则跨午夜的两笔扣费（分属两天）会被加在一起
+        let settled = store.dailyMode ? store.lastSettlement : store.used24h
+        statValues[1].stringValue = settled > 0 ? "¥" + String(format: "%.2f", settled)
             : (insufficient ? "积累中" : "—")
-        statValues[1].textColor = store.used24h > 0 ? Theme.text : Theme.dim
+        statValues[1].textColor = settled > 0 ? Theme.text : Theme.dim
+        if store.dailyMode, let day = store.lastSettledDay {
+            statTitles[1].stringValue = day + " 结算"
+        } else {
+            statTitles[1].stringValue = "最近一次结算"
+        }
         statValues[2].stringValue = store.daysLeft.map { String(format: "%.1f 天", $0) }
             ?? (insufficient ? "积累中" : "—")
         statValues[2].textColor = store.daysLeft != nil ? Theme.text : Theme.dim

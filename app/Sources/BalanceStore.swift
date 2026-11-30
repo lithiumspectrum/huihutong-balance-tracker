@@ -79,7 +79,11 @@ final class BalanceStore {
     private(set) var changes: [ChangeItem] = []
     private(set) var failures: [Date] = []
     private(set) var avgDaily = 0.0
+    private(set) var avgDays = 0          // 参与日均计算的完整余额日数
     private(set) var used24h = 0.0
+    private(set) var lastSettlement = 0.0 // 最近一个已结算完的余额日花了多少
+    private(set) var lastSettledDay: String? = nil
+    private(set) var todayUsed = 0.0      // 今天这个余额日到目前为止
     private(set) var daysLeft: Double? = nil
     private(set) var consecutiveFails = 0
     private(set) var lastUpdate = Date()
@@ -186,14 +190,23 @@ final class BalanceStore {
         apply(config: readConfig(), dbData: readDatabase())
     }
 
+    /// 某个余额日"结束"的时刻 = 次日 dayBoundary
+    func dayEnd(_ day: Date) -> Date {
+        let next = Calendar.current.date(byAdding: .day, value: 1, to: day) ?? day
+        return next.addingTimeInterval(Self.boundaryOffset(dayBoundary))
+    }
+
     private func recompute() {
         guard let last = samples.last else {
-            avgDaily = 0; used24h = 0; daysLeft = nil; changes = []
+            avgDaily = 0; avgDays = 0; used24h = 0; lastSettlement = 0
+            lastSettledDay = nil; todayUsed = 0; daysLeft = nil; changes = []
             return
         }
         let now = Date()
-        var used7 = 0.0, usedDay = 0.0
+        var usedDay = 0.0
         var rows: [ChangeItem] = []
+        // 按"余额日"归集扣费：00:20 那笔扣的其实是前一天的用量，不能算进今天
+        var spentByDay: [Date: Double] = [:]
 
         for index in 1..<samples.count {
             let previous = samples[index - 1], current = samples[index]
@@ -205,21 +218,45 @@ final class BalanceStore {
             }
             guard delta < 0 else { continue }
             if current.date >= now.addingTimeInterval(-86400) { usedDay += -delta }
-            if current.date >= now.addingTimeInterval(-7 * 86400) { used7 += -delta }
+            spentByDay[balanceDay(of: current.date), default: 0] += -delta
         }
-        // 分母用"已观测天数"（首条样本到现在），而不是"首次出现下降"那天：
-        // 计费集中在上午，某天没花钱就没有下降事件，按"首次下降"起算会把那天整段漏掉，
-        // 等于把两天的钱摊到一天上，日均被高估近一倍（实测 ¥22.8 vs 实际 ¥14）。
-        let coverageDays = samples.count > 1
-            ? now.timeIntervalSince(samples[0].date) / 86400.0
-            : 0
-        let spanDays = max(1.0, min(7.0, coverageDays))
-        avgDaily = used7 > 0 ? used7 / spanDays : 0
+
+        // 只拿"已经结束"的余额日算日均：今天还没扣完，混进分母会把日均压低。
+        // 而且逐日枚举（而不是只挑有扣费的日子）：某天一分钱没花也要占一格，
+        // 否则等于把 6 天的钱摊到 5 天，日均被高估。
+        var completed: [Date] = []
+        if let first = samples.first {
+            var cursor = balanceDay(of: first.date)
+            while dayEnd(cursor) <= now {
+                completed.append(cursor)
+                cursor = Calendar.current.date(byAdding: .day, value: 1, to: cursor) ?? cursor.addingTimeInterval(86400)
+            }
+        }
+        let recent = Array(completed.suffix(7))
+        avgDays = recent.count
+        let total = recent.reduce(0.0) { $0 + (spentByDay[$1] ?? 0) }
+        avgDaily = recent.isEmpty ? 0 : total / Double(recent.count)
+
+        if let lastDay = completed.last {
+            lastSettlement = spentByDay[lastDay] ?? 0
+            lastSettledDay = Self.monthDay.string(from: lastDay)
+        } else {
+            lastSettlement = 0
+            lastSettledDay = nil
+        }
+        todayUsed = spentByDay[balanceDay(of: now)] ?? 0
+
         used24h = usedDay
         daysLeft = avgDaily > 0 ? last.value / avgDaily : nil
         changes = Array(rows.suffix(6).reversed())
         dailyPoints = Self.buildDailyPoints(samples: samples, dayBoundary: dayBoundary)
     }
+
+    static let monthDay: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd"
+        return f
+    }()
 
     /// 计费边界的时刻偏移（把 "08:00" 变成当天 0 点起的秒数）
     static func boundaryOffset(_ boundary: String) -> TimeInterval {
@@ -249,11 +286,12 @@ final class BalanceStore {
         }
 
         // 先找充值：余额比上一条高就是充值了；记下"充值后"和"充值前"
-        var recharges: [Date: (date: Date, after: Double, before: Double)] = [:]
+        // 一天可能充多次，所以按天存成数组（只留最后一笔会把前一次跳升抹掉）
+        var recharges: [Date: [(date: Date, after: Double, before: Double)]] = [:]
         if samples.count > 1 {
             for index in 1..<samples.count where samples[index].value - samples[index - 1].value > 0.005 {
-                recharges[balanceDay(of: samples[index].date)] =
-                    (samples[index].date, samples[index].value, samples[index - 1].value)
+                recharges[balanceDay(of: samples[index].date), default: []]
+                    .append((samples[index].date, samples[index].value, samples[index - 1].value))
             }
         }
 
@@ -264,14 +302,16 @@ final class BalanceStore {
 
         var points: [DailyPoint] = []
         for (day, items) in buckets {
-            if let recharge = recharges[day] {
+            if let dayRecharges = recharges[day], let first = dayRecharges.first {
                 // 充值当天特殊：这一天的余额被打断成两段，给两个点，
                 // 充值前那一段的最后一笔 + 充值后，否则跳升会被抹平
-                let before = items.filter { $0.0 < recharge.date }
+                let before = items.filter { $0.0 < first.date }
                 let rep = before.max { $0.0 < $1.0 } ?? items.min { $0.0 < $1.0 }!
                 points.append(DailyPoint(date: rep.0, value: rep.1, isRecharge: false))
-                points.append(DailyPoint(date: recharge.date, value: recharge.after,
-                                         isRecharge: true, from: recharge.before))
+                for recharge in dayRecharges {
+                    points.append(DailyPoint(date: recharge.date, value: recharge.after,
+                                             isRecharge: true, from: recharge.before))
+                }
             } else {
                 let rep = items.max { $0.0 < $1.0 }!
                 points.append(DailyPoint(date: rep.0, value: rep.1, isRecharge: false))
