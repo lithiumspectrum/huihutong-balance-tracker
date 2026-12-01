@@ -138,7 +138,7 @@ final class BalanceViewController: NSViewController {
     private let height: CGFloat = 622
 
     private let roomLabel = makeLabel("宿舍水电余额", size: 13, weight: .semibold)
-    private let subtitleLabel = makeLabel("每天 07:30 采样（08:00 前）· 充值后手动补采", size: 10, color: Theme.dim)
+    private let subtitleLabel = makeLabel("每天 07:30 / 12:00 / 20:00 采样 · 漏采自动补", size: 10, color: Theme.dim)
     private let currencyLabel = makeLabel("¥", size: 17, weight: .medium, color: Theme.dim)
     private let balanceLabel = makeLabel("—", size: 34, weight: .semibold)
     private let pill = PillView()
@@ -187,7 +187,7 @@ final class BalanceViewController: NSViewController {
 
         // ---- 顶部 ----
         roomLabel.frame = NSRect(x: margin, y: 14, width: 280, height: 17)
-        subtitleLabel.frame = NSRect(x: margin, y: 33, width: 300, height: 13)
+        subtitleLabel.frame = NSRect(x: margin, y: 33, width: 330, height: 13)
         root.addSubview(roomLabel)
         root.addSubview(subtitleLabel)
 

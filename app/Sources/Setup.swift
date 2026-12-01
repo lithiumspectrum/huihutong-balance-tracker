@@ -185,7 +185,7 @@ enum SetupFlow {
             process.waitUntilExit()
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             let text = String(data: data, encoding: .utf8) ?? ""
-            notify(process.terminationStatus == 0 ? "采样任务已安装（每天 12:00）" : "安装失败\n" + text)
+            notify(process.terminationStatus == 0 ? "采样任务已安装（每天 07:30 / 12:00 / 20:00 + 漏采补采）" : "安装失败\n" + text)
         } catch {
             alert("安装失败", error.localizedDescription)
         }

@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  补采守卫（catch-up guard）。由 scripts/install_launchd.sh 填充占位符后安装。
+
+  为什么需要它：07:30 / 12:00 / 20:00 三个时刻只要有一个撞上"没网""刚唤醒""token 被顶掉"，
+  当天就可能少一个点。这个任务每 15 分钟醒一次，跑 `tracker.py guard`：
+  它只读本地 SQLite（不联网），检查刚才那些时刻的窗口里有没有成功样本，
+  只有当某个时刻确实缺了，才去请求一次余额并写进数据库。
+
+  StartInterval = 3600 表示"每小时"，这里用 900 秒（15 分钟）；
+  StartInterval 与 StartCalendarInterval 的区别：前者是间隔触发，后者是每天固定时刻触发。
+  ThrottleInterval 是两次启动之间的最小间隔（秒），防止意外密集重跑。
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.github.lithiumspectrum.balance-tracker.guard</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON__</string>
+        <string>__APP_DIR__/tracker.py</string>
+        <string>guard</string>
+        <string>--quiet</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__APP_DIR__</string>
+
+    <key>StartInterval</key>
+    <integer>900</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>__APP_DIR__/logs/guard.out</string>
+    <key>StandardErrorPath</key>
+    <string>__APP_DIR__/logs/guard.err</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>TZ</key>
+        <string>Asia/Shanghai</string>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>LowPriorityIO</key>
+    <true/>
+</dict>
+</plist>

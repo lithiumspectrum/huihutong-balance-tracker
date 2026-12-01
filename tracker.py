@@ -572,6 +572,24 @@ def sampling_mode(cfg: dict) -> str:
     return str((cfg.get("sampling") or {}).get("mode") or "daily")
 
 
+def daily_slots(cfg: dict) -> list:
+    """每天要采样的时刻列表（HH:MM），从 sampling.daily_at 读，允许写成单个字符串。
+
+    一天排多个时刻的理由：手机端网络时好时坏，07:30 那次没网就整天没有样本；
+    12:00 / 20:00 是备份点，任何一个成功都能让当天有数据。
+    """
+    raw = (cfg.get("sampling") or {}).get("daily_at") or ["07:30"]
+    if isinstance(raw, str):
+        raw = [raw]
+    out = []
+    for item in raw:
+        try:
+            out.append(_parse_hhmm(str(item)))
+        except Exception:
+            continue
+    return sorted(set(out)) or [(7, 30)]
+
+
 def day_boundary(cfg: dict) -> tuple:
     """计费窗口起点，默认 08:00。用来判断一条样本的余额"属于哪一天"。"""
     raw = str((cfg.get("sampling") or {}).get("day_boundary") or "08:00")
@@ -938,7 +956,8 @@ def render_dashboard(conn, cfg: dict) -> str:
         "generated_at": now_local().strftime("%Y-%m-%d %H:%M"),
         "threshold": threshold,
         "mode": sampling_mode(cfg),
-        "daily_at": str((cfg.get("sampling") or {}).get("daily_at") or "07:30"),
+        "daily_at": " / ".join("%02d:%02d" % hm for hm in daily_slots(cfg)),
+        "daily_at_single": "%02d:%02d" % daily_slots(cfg)[0],
         "day_boundary": str((cfg.get("sampling") or {}).get("day_boundary") or "08:00"),
         "daily_points": daily_points(conn, cfg),
         "interval_minutes": int(cfg["sampling"]["interval_minutes"]),
@@ -954,8 +973,10 @@ def render_dashboard(conn, cfg: dict) -> str:
             template = fh.read()
     else:
         template = "<html><body><pre>__STATE_JSON__</pre></body></html>"
+    slots_text = " / ".join("%02d:%02d" % hm for hm in daily_slots(cfg))
     html = (template
             .replace("__ROOM_LABEL__", cfg["room"]["label"])
+            .replace("__SLOTS__", slots_text)
             .replace("__STATE_JSON__", json.dumps(payload, ensure_ascii=False)))
 
     out = cfg["dashboard"]["path"]
@@ -970,11 +991,12 @@ def render_dashboard(conn, cfg: dict) -> str:
 # 命令
 # --------------------------------------------------------------------------- #
 def do_sample(cfg: dict, sec: dict, quiet: bool = False,
-              render: bool = True, allow_login: bool = True) -> dict:
+              render: bool = True, allow_login: bool = True,
+              source: str = "api") -> dict:
     conn = db_connect(cfg)
     result = fetch_balance(cfg, sec, allow_login=allow_login)
     ts = int(time.time())
-    stored = insert_sample(conn, ts, result["balance"], result["raw"], result["ok"])
+    stored = insert_sample(conn, ts, result["balance"], result["raw"], result["ok"], source)
     # 同一秒的重复采样不再写 CSV，否则镜像里会出现两行一样的记录
     if stored and cfg["storage"].get("csv_mirror", True):
         csv_mirror(ts, result["balance"], result["raw"], result["ok"])
@@ -1020,6 +1042,47 @@ def cmd_fetch(args) -> int:
         log("补采触发：最近成功采样 %s" % ("无记录" if age is None else "%.0f 分钟前" % age))
 
     result = do_sample(cfg, sec, quiet=args.quiet)
+    return 0 if result["ok"] else 2
+
+
+def cmd_guard(args) -> int:
+    """补采守卫：检查最近 36 小时里有没有"该采却没采成"的时刻，有就立刻补一次。
+
+    launchd 每 15 分钟跑一次这个命令，它只查本地数据库（不发网络请求），
+    确认某个时刻的窗口内没有任何成功样本，才真的去请求一次余额。
+    这样网络断多久，就每 15 分钟重试一次，直到成功为止；已经采过的时刻不会重复请求。
+    """
+    cfg, sec = load_config(), load_secrets()
+    slots = daily_slots(cfg)
+    now = int(time.time())
+    grace = 15 * 60                     # 窗口：到点后 15 分钟内都算"这一格还没结束"
+    conn = db_connect(cfg)
+    missing = []
+    for back in range(2, -1, -1):
+        day = (datetime.fromtimestamp(now, TZ_LOCAL) - timedelta(days=back)).date()
+        for hour, minute in slots:
+            slot_ts = int(datetime.combine(day, datetime.min.time())
+                          .replace(tzinfo=TZ_LOCAL, hour=hour, minute=minute).timestamp())
+            if now < slot_ts + grace:   # 还没到点，或窗口还没关，交给定时任务
+                continue
+            # 只要"这个时刻（含提前 5 分钟）之后"有过任何一次成功采样，就算这一格已经有着落。
+            # 用"之后任意时刻"而不是"窗口内"，是为了让补采成功一次之后不再反复重试：
+            # 12:00 失败、12:20 补上，12:20 那条同样满足 12:00 这一格。
+            row = conn.execute(
+                "SELECT 1 FROM samples WHERE ok=1 AND ts>=? LIMIT 1",
+                (slot_ts - 300,)).fetchone()
+            if not row:
+                missing.append(slot_ts)
+    conn.close()
+
+    if not missing:
+        log("补采检查：没有缺口")
+        return 0
+
+    stamps = ", ".join(datetime.fromtimestamp(t, TZ_LOCAL).strftime("%m-%d %H:%M")
+                       for t in missing)
+    log("补采检查：缺 %d 个时刻（%s），现在补采" % (len(missing), stamps))
+    result = do_sample(cfg, sec, quiet=args.quiet, source="catchup")
     return 0 if result["ok"] else 2
 
 
@@ -1217,9 +1280,11 @@ def cmd_status(args) -> int:
     print("阈值    : ¥%.2f" % threshold)
     win = (cfg.get("sampling") or {}).get("window") or {}
     if sampling_mode(cfg) == "daily":
-        print("采样策略: 每天 %s 采一次（在 %s 计费开始前，采到的就是前一天结算后的余额）"
-              % (str((cfg.get("sampling") or {}).get("daily_at") or "07:30"),
-                 str((cfg.get("sampling") or {}).get("day_boundary") or "08:00")))
+        print("采样策略: 每天 %s（共 %d 次；失败时每 15 分钟自动补采，直到成功）"
+              % (" / ".join("%02d:%02d" % hm for hm in daily_slots(cfg)),
+                 len(daily_slots(cfg))))
+        print("            %s 之前的样本算前一天（余额日边界）"
+              % str((cfg.get("sampling") or {}).get("day_boundary") or "08:00"))
     elif win.get("start") and win.get("end"):
         print("采样策略: 每天 %s–%s 每 %d 秒密集采样，其余时间手动补采"
               % (win["start"], win["end"], int(win.get("interval_seconds") or 30)))
@@ -1402,8 +1467,8 @@ def cmd_setup(args) -> int:
     print("房间：%s" % label)
     print("room_id（余额接口用）：%s" % cfg["room"]["room_id"])
     print("当前余额：¥%.2f" % balance)
-    print("下一步：./scripts/install_launchd.sh 安装每日采样任务（%s）"
-          % str((cfg.get("sampling") or {}).get("daily_at") or "07:30"))
+    print("下一步：./scripts/install_launchd.sh 安装采样任务（每天 %s）"
+          % " / ".join("%02d:%02d" % hm for hm in daily_slots(cfg)))
     return 0
 
 
@@ -1494,6 +1559,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_fetch.add_argument("--if-stale", type=int, default=0, metavar="MIN",
                          help="仅在最近成功采样早于 MIN 分钟时才采（launchd 的补采用）")
     p_fetch.set_defaults(func=cmd_fetch)
+
+    p_guard = sub.add_parser("guard", help="补采守卫：该采的时刻缺样本就立刻补一次（launchd 每 15 分钟调用）")
+    p_guard.add_argument("--quiet", action="store_true")
+    p_guard.set_defaults(func=cmd_guard)
 
     p_run = sub.add_parser("run", help="前台常驻循环（不用 launchd 的替代方案）")
     p_run.set_defaults(func=cmd_run)

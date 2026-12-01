@@ -1,23 +1,28 @@
 #!/bin/bash
 # ---------------------------------------------------------------------------
-# 安装每日采样任务（用户级 LaunchAgent）：每天 07:30 采一次（早于 08:00 计费）
+# 安装采样任务（用户级 LaunchAgent），一共两个：
+#   1) io.github.lithiumspectrum.balance-tracker        每天按 config 里的时刻采（默认 07:30 / 12:00 / 20:00）
+#   2) io.github.lithiumspectrum.balance-tracker.guard  每 15 分钟检查一次有没有漏采，缺了就补
 #
 # 术语：
-#   launchd      = launch daemon（macOS 的系统级/用户级任务调度守护进程）
+#   launchd      = launch daemon（macOS 的任务调度守护进程）
 #   launchctl    = launch control（控制 launchd 的命令行工具）
-#   plist        = property list（Apple 的属性列表格式，类似 XML 的键值配置）
+#   plist        = property list（Apple 的属性列表格式，XML 键值对）
 #   LaunchAgent  = 以登录用户身份运行的任务（~/Library/LaunchAgents），区别于需要 root 的 LaunchDaemon
+#   bootstrap    = 把 plist 注册进 launchd 的 gui 域（替代已废弃的 launchctl load）
+#   bootout      = 反向操作，让 launchd 停止并移除该任务
+#   kickstart -k = 立刻强杀并重启该任务，用于安装后马上验证一次
 #
 # 用法：
-#   ./scripts/install_launchd.sh            # 安装或重装
+#   ./scripts/install_launchd.sh                                     # 安装或重装
 #   ./scripts/install_launchd.sh --python /opt/homebrew/bin/python3   # 指定解释器
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LABEL="io.github.lithiumspectrum.balance-tracker"
+GUARD_LABEL="io.github.lithiumspectrum.balance-tracker.guard"
 AGENTS_DIR="$HOME/Library/LaunchAgents"
-PLIST_PATH="$AGENTS_DIR/$LABEL.plist"
 PYTHON="/usr/bin/python3"
 UID_NUM="$(id -u)"
 
@@ -45,27 +50,57 @@ fi
 
 mkdir -p "$AGENTS_DIR" "$APP_DIR/logs"
 
-# 渲染 plist（用 | 作分隔符，避免路径里的 / 冲突）
-sed -e "s|__APP_DIR__|$APP_DIR|g" -e "s|__PYTHON__|$PYTHON|g" \
-  "$APP_DIR/launchd/$LABEL.plist.template" > "$PLIST_PATH"
+# 渲染 plist：先用 python 按 config.json 的 sampling.daily_at 展开出多个触发时刻，
+# 再替换模板里的 __APP_DIR__ / __PYTHON__ / __CALENDAR__ 占位符。
+render() {   # $1 = 模板路径, $2 = 输出路径
+  "$PYTHON" - "$APP_DIR" "$PYTHON" "$1" "$2" <<'PY'
+import json, sys
+app, py, tpl, out = sys.argv[1:5]
+try:
+    slots = json.load(open(app + "/config.json", encoding="utf-8"))["sampling"]["daily_at"]
+except Exception:
+    slots = ["07:30"]
+if isinstance(slots, str):
+    slots = [slots]
+entries = []
+for s in slots:
+    parts = str(s).replace("：", ":").split(":")
+    entries.append(
+        "        <dict>\n"
+        "            <key>Hour</key>\n"
+        "            <integer>%d</integer>\n"
+        "            <key>Minute</key>\n"
+        "            <integer>%d</integer>\n"
+        "        </dict>" % (int(parts[0]), int(parts[1]) if len(parts) > 1 else 0))
+calendar = "\n".join(entries)
+text = open(tpl, encoding="utf-8").read()
+text = text.replace("__APP_DIR__", app).replace("__PYTHON__", py)
+text = text.replace("__CALENDAR__", calendar)
+open(out, "w", encoding="utf-8").write(text)
+print("  渲染 %s  触发时刻 %s" % (out, ", ".join(str(s) for s in slots)))
+PY
+}
 
-# 幂等：已加载则先卸载（bootout = 让 launchd 停止并移除该任务）
-launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
+render "$APP_DIR/launchd/$LABEL.plist.template" "$AGENTS_DIR/$LABEL.plist"
+render "$APP_DIR/launchd/$GUARD_LABEL.plist.template" "$AGENTS_DIR/$GUARD_LABEL.plist"
 
-# bootstrap = 把 plist 注册进 launchd 的 gui 域（新式写法，替代已废弃的 launchctl load）
-launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH"
-launchctl enable "gui/$UID_NUM/$LABEL"
+for L in "$LABEL" "$GUARD_LABEL"; do
+  launchctl bootout "gui/$UID_NUM/$L" 2>/dev/null || true
+  launchctl bootstrap "gui/$UID_NUM" "$AGENTS_DIR/$L.plist"
+  launchctl enable "gui/$UID_NUM/$L"
+done
 
-# kickstart -k = 立即强杀并重启该任务，用于安装后立刻验证一次
-launchctl kickstart -k "gui/$UID_NUM/$LABEL"
+# 立即验证一次：守卫先判断"有没有缺口"，没有就不联网，安全
+launchctl kickstart -k "gui/$UID_NUM/$GUARD_LABEL"
 
-echo "已安装：$PLIST_PATH"
+echo "已安装：$AGENTS_DIR/$LABEL.plist"
+echo "        $AGENTS_DIR/$GUARD_LABEL.plist"
 echo "解释器：$PYTHON"
-echo "触发规则：每天 07:30 触发一次（StartCalendarInterval Hour=7 Minute=30），跑 fetch --quiet；"
-echo "          07:30 早于 08:00 计费，所以采到的是前一天结算后的余额，曲线按天取点；"
-echo "          充值后手动点 App 的\"立即采样\"，会在当天多一个充值点。"
+echo "触发规则：每天按 config.json 的 sampling.daily_at 采样（默认 07:30 / 12:00 / 20:00）；"
+echo "          07:30 早于 08:00 计费，采到的是前一天结算后的余额（余额日的收尾快照）；"
+echo "          12:00 / 20:00 是备份点；漏采时守卫每 15 分钟补一次，直到成功。"
 echo
 echo "查看状态： launchctl print gui/$UID_NUM/$LABEL | head -30"
-echo "手动触发： launchctl kickstart -k gui/$UID_NUM/$LABEL"
+echo "手动触发： launchctl kickstart -k gui/$UID_NUM/$GUARD_LABEL"
 echo "查看日志： tail -f $APP_DIR/logs/tracker.log"
 echo "卸载任务： $APP_DIR/scripts/uninstall_launchd.sh"

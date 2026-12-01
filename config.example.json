@@ -17,7 +17,11 @@
       "interval_seconds": 30
     },
     "mode": "daily",
-    "daily_at": "07:30",
+    "daily_at": [
+      "07:30",
+      "12:00",
+      "20:00"
+    ],
     "day_boundary": "08:00"
   },
   "alert": {

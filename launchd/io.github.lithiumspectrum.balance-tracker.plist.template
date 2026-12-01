@@ -2,11 +2,14 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   launchd 用户级定时任务模板（由 scripts/install_launchd.sh 填充占位符后安装）。
-  每天 07:30 采一次余额：扣费发生在 08:00 之后（实测 08:00–11:00）。
-  在计费开始之前采，拿到的就一定是"前一天已经结算完"的余额，
-  所以这条样本归属于前一天，日与日之间首尾相接、不重不漏。
-  充值后手动点菜单栏 App 的"立即采样"补一笔，曲线上会出现向上的台阶。
-  需要研究扣费细节时，再手动跑 `tracker.py watch` 做窗口密集采样。
+
+  一天排多个时刻（来自 config.json 的 sampling.daily_at，默认 07:30 / 12:00 / 20:00）：
+    - 07:30 早于 08:00 计费开始，采到的一定是"前一天已经结算完"的余额，即当天的收尾快照；
+    - 12:00 / 20:00 是备份点：手机没网、Mac 刚唤醒之类的情况用一个备用时刻兜住；
+    - 三个时刻都没成功时，由 guard（每 15 分钟跑一次的补采守卫）自动补上。
+
+  StartCalendarInterval 既可以是一个 dict，也可以是 dict 数组（数组 = 多个触发时刻），
+  这里由安装脚本按 daily_at 展开成数组。
 -->
 <plist version="1.0">
 <dict>
@@ -25,15 +28,12 @@
     <string>__APP_DIR__</string>
 
     <key>StartCalendarInterval</key>
-    <dict>
-        <key>Hour</key>
-        <integer>7</integer>
-        <key>Minute</key>
-        <integer>30</integer>
-    </dict>
+    <array>
+__CALENDAR__
+    </array>
 
     <key>RunAtLoad</key>
-    <true/>
+    <false/>
 
     <key>StandardOutPath</key>
     <string>__APP_DIR__/logs/launchd.out</string>

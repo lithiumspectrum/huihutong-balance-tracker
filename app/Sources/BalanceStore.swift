@@ -54,9 +54,25 @@ private struct ConfigFile: Decodable {
     struct Sampling: Decodable {
         let interval_minutes: Int?
         let mode: String?
-        let daily_at: String?
+        let daily_at: SlotValue?
         let day_boundary: String?
     }
+    /// daily_at 既可能是 "07:30" 也可能是 ["07:30","12:00","20:00"]，
+    /// 用这个包装统一成数组，否则换了配置格式解码会整个失败、界面回落到默认值
+    struct SlotValue: Decodable {
+        let list: [String]
+        init(from decoder: Decoder) throws {
+            let container = try? decoder.singleValueContainer()
+            if let text = try? container?.decode(String.self) {
+                list = [text]
+            } else if let many = try? container?.decode([String].self) {
+                list = many
+            } else {
+                list = ["07:30"]
+            }
+        }
+    }
+
     let room: Room
     let alert: Alert
     let sampling: Sampling?
@@ -72,6 +88,7 @@ final class BalanceStore {
     private(set) var intervalMinutes = 60
     private(set) var dailyMode = true
     private(set) var dailyAt = "07:30"
+    private(set) var dailySlots: [String] = ["07:30"]
     /// 计费窗口起点：早于这个时刻采到的余额算前一天
     private(set) var dayBoundary = "08:00"
     private(set) var samples: [BalanceSample] = []
@@ -175,7 +192,9 @@ final class BalanceStore {
             self.threshold = config.alert.threshold_yuan
             self.intervalMinutes = config.sampling?.interval_minutes ?? 60
             self.dailyMode = (config.sampling?.mode ?? "daily") == "daily"
-            self.dailyAt = config.sampling?.daily_at ?? "07:30"
+            let slots = config.sampling?.daily_at?.list ?? ["07:30"]
+            self.dailySlots = slots
+            self.dailyAt = slots.joined(separator: " / ")
             self.dayBoundary = config.sampling?.day_boundary ?? "08:00"
         }
         self.samples = dbData.samples
