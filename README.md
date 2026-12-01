@@ -217,7 +217,7 @@ git status --ignored --short | grep -E 'secrets|config.json|data/|logs/'   # 看
 git ls-files | grep -E 'secrets.json|config.json'                          # 必须无输出
 ```
 
-- **建议建私有仓库（private）**：这个仓库里的房间号、房间名属于居住信息。
+- **仓库可见性**：房间号、房间名属于居住信息，默认建议私有；代码里未包含凭据，若公开请确认 `data/`、`secrets.json`、`config.json` 均已在 `.gitignore` 中。
 - `.githooks/pre-commit` 会拦下完整 JWT / openId / unionId；`clone` 之后记得执行一次
   `git config core.hooksPath .githooks`，否则钩子不生效（Git 出于安全不自动执行他人仓库的钩子）。
 - 数据与凭据不进仓库，所以**换机器时靠拷目录**（`data/` + `secrets.json`），不是靠 `git clone`。
@@ -228,3 +228,7 @@ git ls-files | grep -E 'secrets.json|config.json'                          # 必
 2. token 是单会话的：手机打开小程序会顶掉脚本的 token，脚本下次采样自动重登，**自愈但有约 1 小时的盲区**。
 3. 微信换绑 / 小程序改版会导致自动登录失效，届时按 `docs/API.md` 7.2 重新抓一次包，更新 `openid`/`unionid` 即可。
 4. 只在登录状态下运行；未登录时 launchd 任务仍在，但通知发不出（日志照写）。
+
+## 11. 许可证
+
+MIT License，见 [LICENSE](LICENSE)。代码可自由使用、修改、再发布，需保留版权声明；软件按"现状"提供，不附带任何担保。
