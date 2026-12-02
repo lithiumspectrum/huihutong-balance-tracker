@@ -340,17 +340,22 @@ final class BalanceViewController: NSViewController {
         statValues[0].stringValue = store.avgDaily > 0 ? "¥" + String(format: "%.2f", store.avgDaily)
             : (insufficient ? "积累中" : "—")
         statValues[0].textColor = store.avgDaily > 0 ? Theme.text : Theme.dim
-        // 按日采样时，这张卡报"最近一个已经结算完的余额日"，而不是滚动 24 小时累加，
-        // 否则跨午夜的两笔扣费（分属两天）会被加在一起
-        let settled = store.dailyMode ? store.lastSettlement : store.used24h
+        // 这张卡的口径：今天已经开始扣钱 → 显示"今天到目前为止"，昨天的结算退到标题之外；
+        // 今天还没扣钱 → 显示最近一个走完的余额日。绝不把两天的下降加在一起。
+        var settled = store.dailyMode ? store.lastSettlement : store.used24h
+        var title = "最近一次结算"
+        if store.dailyMode {
+            if store.todayUsed > 0 {
+                settled = store.todayUsed
+                title = (store.todayLabel.isEmpty ? "今日" : store.todayLabel) + " 已扣"
+            } else if let day = store.lastSettledDay {
+                title = day + " 结算"
+            }
+        }
         statValues[1].stringValue = settled > 0 ? "¥" + String(format: "%.2f", settled)
             : (insufficient ? "积累中" : "—")
         statValues[1].textColor = settled > 0 ? Theme.text : Theme.dim
-        if store.dailyMode, let day = store.lastSettledDay {
-            statTitles[1].stringValue = day + " 结算"
-        } else {
-            statTitles[1].stringValue = "最近一次结算"
-        }
+        statTitles[1].stringValue = title
         statValues[2].stringValue = store.daysLeft.map { String(format: "%.1f 天", $0) }
             ?? (insufficient ? "积累中" : "—")
         statValues[2].textColor = store.daysLeft != nil ? Theme.text : Theme.dim

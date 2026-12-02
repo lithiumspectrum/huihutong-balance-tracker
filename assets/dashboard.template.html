@@ -203,9 +203,19 @@ function renderHeader(){
   el("s1").innerHTML = st.avg_daily_7d > 0 ? fmtMoney(st.avg_daily_7d) + "<small>/天</small>" : "—";
   if(DAILY){
     el("s1n") && (el("s1n").textContent = st.avg_days ? "按最近 " + st.avg_days + " 个完整日" : "按余额下降累计估算");
-    el("s2").innerHTML = st.last_settlement > 0 ? fmtMoney(st.last_settlement) : "—";
-    el("s2n").textContent = (st.last_settled_day ? st.last_settled_day + " 全天" : "尚无完整日") +
-      (st.today_used > 0 ? " · 今日已扣 " + fmtMoney(st.today_used) : "");
+    if(st.today_used > 0){
+      // 今天这一天已经开始扣钱了：主数值给"今天到目前为止"，昨天（最近一个走完的日子）退到副标题。
+      // 这样日期一翻就不会出现"已经 12-02 了，卡片还在说 12-01"的错位感。
+      el("s2k").textContent = st.today_label + " 已扣（进行中）";
+      el("s2").innerHTML = fmtMoney(st.today_used);
+      el("s2n").textContent = st.last_settled_day
+        ? "上一日 " + st.last_settled_day + " 结算 " + fmtMoney(st.last_settlement) : "尚无完整日";
+    } else {
+      el("s2k").textContent = st.last_settled_day ? st.last_settled_day + " 结算" : "最近一次结算";
+      el("s2").innerHTML = st.last_settlement > 0 ? fmtMoney(st.last_settlement) : "—";
+      el("s2n").textContent = st.last_settled_day
+        ? st.last_settled_day + " 全天 · " + st.today_label + " 暂无扣费" : "尚无完整日";
+    }
   } else {
     el("s2").innerHTML = st.used_24h > 0 ? fmtMoney(st.used_24h) : "—";
   }

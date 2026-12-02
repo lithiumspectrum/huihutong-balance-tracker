@@ -101,6 +101,7 @@ final class BalanceStore {
     private(set) var lastSettlement = 0.0 // 最近一个已结算完的余额日花了多少
     private(set) var lastSettledDay: String? = nil
     private(set) var todayUsed = 0.0      // 今天这个余额日到目前为止
+    private(set) var todayLabel = ""      // 今天这个余额日的日期（MM-dd）
     private(set) var daysLeft: Double? = nil
     private(set) var consecutiveFails = 0
     private(set) var lastUpdate = Date()
@@ -171,7 +172,9 @@ final class BalanceStore {
         run("SELECT ts, balance FROM samples WHERE ok=1 ORDER BY ts") { ts, value in
             samples.append(BalanceSample(date: Date(timeIntervalSince1970: Double(ts)), value: value))
         }
-        run("SELECT ts, 0 FROM samples WHERE ok=0 ORDER BY ts") { ts, _ in
+        // 同网页口径：只算"最后一次成功之后"的失败，补采救回来的失败不上报
+        run("SELECT ts, 0 FROM samples WHERE ok=0 "
+            + "AND ts > (SELECT COALESCE(MAX(ts), 0) FROM samples WHERE ok=1) ORDER BY ts") { ts, _ in
             failures.append(Date(timeIntervalSince1970: Double(ts)))
         }
 
@@ -218,7 +221,7 @@ final class BalanceStore {
     private func recompute() {
         guard let last = samples.last else {
             avgDaily = 0; avgDays = 0; used24h = 0; lastSettlement = 0
-            lastSettledDay = nil; todayUsed = 0; daysLeft = nil; changes = []
+            lastSettledDay = nil; todayUsed = 0; todayLabel = ""; daysLeft = nil; changes = []
             return
         }
         let now = Date()
@@ -263,7 +266,9 @@ final class BalanceStore {
             lastSettlement = 0
             lastSettledDay = nil
         }
-        todayUsed = spentByDay[balanceDay(of: now)] ?? 0
+        let today = balanceDay(of: now)
+        todayUsed = spentByDay[today] ?? 0
+        todayLabel = Self.monthDay.string(from: today)
 
         used24h = usedDay
         daysLeft = avgDaily > 0 ? last.value / avgDaily : nil

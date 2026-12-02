@@ -797,6 +797,7 @@ def compute_stats(conn, cfg: dict) -> dict:
             "last_settlement": round(last_settlement, 2),
             "last_settled_day": (last_settled_day.strftime("%m-%d") if last_settled_day else None),
             "today_used": round(today_used, 2),
+            "today_label": today.strftime("%m-%d"),
             "days_left": (round(days_left, 1) if days_left is not None else None),
             "min_30d": (round(min_30d, 2) if min_30d is not None else None),
             "max_30d": (round(max_30d, 2) if max_30d is not None else None),
@@ -804,7 +805,11 @@ def compute_stats(conn, cfg: dict) -> dict:
         },
         "failures": [
             {"ts": int(row[0]), "iso": row[1]} for row in conn.execute(
-                "SELECT ts, ts_iso FROM samples WHERE ok=0 ORDER BY ts DESC LIMIT 50"
+                # 只报"最后一次成功之后仍然存在的失败"：失败被随后的补采救回来，
+                # 就不该在页面上挂着"采样失败"，否则每次补采都在制造噪音。
+                "SELECT ts, ts_iso FROM samples WHERE ok=0 "
+                "AND ts > (SELECT COALESCE(MAX(ts), 0) FROM samples WHERE ok=1) "
+                "ORDER BY ts DESC LIMIT 50"
             ).fetchall()
         ],
         "threshold": threshold,
